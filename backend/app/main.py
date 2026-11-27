@@ -1167,11 +1167,108 @@ def llm_status():
                 "message": "Ollama did not pass the launcher response test. Check /content/ollama-server.log and /content/ollama-install.log."}
     try:
         response = requests.get(base + "/api/tags", timeout=3); response.raise_for_status()
-        names = [m.get("name") for m in response.json().get("models", [])]
-        configured = model in names or (model + ":latest") in names or (model.endswith(":latest") and model[:-7] in names)
-        return {"available": True, "model": model, "models": names, "configured": bool(configured)}
+        names = [str(m.get("name", "")) for m in response.json().get("models", [])]
+        def present(tag: str) -> bool:
+            return tag in names or tag + ":latest" in names or (tag.endswith(":latest") and tag[:-7] in names)
+        selected_installed = present(model)
+        fallback_config = [x.strip() for x in os.getenv("OLLAMA_FALLBACK_MODELS", "qwen3.5:4b,qwen3.5:2b,qwen3.5:0.8b").split(",") if x.strip()]
+        available_fallbacks = [tag for tag in fallback_config if present(tag)]
+        usable = selected_installed or bool(available_fallbacks)
+        if selected_installed:
+            message = "Ollama is reachable and the selected model is installed. Run the live generation test to verify inference."
+        elif available_fallbacks:
+            message = "The selected model is missing, but backup model(s) are installed: " + ", ".join(available_fallbacks) + ". Run the live generation test."
+        else:
+            message = "Ollama is reachable, but neither the selected model nor any configured backup is installed."
+        return {"available": True, "model": model, "models": names, "configured": bool(usable),
+                "selected_model_installed": bool(selected_installed), "fallback_models": available_fallbacks,
+                "message": message}
     except Exception as exc:
         return {"available": False, "model": model, "models": [], "configured": False, "message": str(exc)}
+
+
+
+def _ollama_chat_text(messages: list[dict], *, model: str | None = None, images: list[str] | None = None,
+                      num_ctx: int = 8192, num_predict: int = 1600, timeout: int = 300,
+                      allow_fallback: bool = True) -> tuple[str, str]:
+    """Run a real non-streaming Ollama chat request and return (model, final_text).
+
+    Qwen thinking is disabled with the top-level `think` field. Reasoning-only output is
+    never shown to users as if it were an answer. If the selected model fails, installed
+    smaller Qwen vision-language models can be used as a controlled fallback.
+    """
+    if not ollama_is_enabled():
+        raise RuntimeError("OLLAMA_ENABLED is off; the Colab launcher did not mark Ollama ready")
+    base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    preferred = (model or os.getenv("OLLAMA_MODEL") or "qwen3.5:4b").strip()
+    tags_response = requests.get(base + "/api/tags", timeout=10)
+    tags_response.raise_for_status()
+    installed_names = [str(item.get("name", "")) for item in tags_response.json().get("models", [])]
+    installed_set = set(installed_names)
+
+    def is_installed(candidate: str) -> bool:
+        return candidate in installed_set or candidate + ":latest" in installed_set or (candidate.endswith(":latest") and candidate[:-7] in installed_set)
+
+    candidates = []
+    failures = []
+    if is_installed(preferred):
+        candidates.append(preferred)
+    else:
+        failures.append(f"{preferred}: configured model tag is not installed")
+    if allow_fallback:
+        configured_fallbacks = [x.strip() for x in os.getenv("OLLAMA_FALLBACK_MODELS", "qwen3.5:4b,qwen3.5:2b,qwen3.5:0.8b").split(",") if x.strip()]
+        for candidate in configured_fallbacks:
+            if candidate not in candidates and is_installed(candidate):
+                candidates.append(candidate)
+    if not candidates:
+        raise RuntimeError("No configured or fallback Ollama model is installed. Installed models: " + ", ".join(installed_names or ["none"]))
+
+    for index, candidate in enumerate(candidates):
+        # The smaller backup model uses a smaller context to reduce T4 memory pressure.
+        context = max(2048, min(int(num_ctx), 8192 if index == 0 else 4096))
+        prediction = max(128, min(int(num_predict), 1800 if index == 0 else 1200))
+        message = dict(messages[-1]) if messages else {"role": "user", "content": "Reply with READY."}
+        if images:
+            message["images"] = images
+        payload = {
+            "model": candidate,
+            "stream": False,
+            "think": False,
+            "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "20m"),
+            "options": {"num_ctx": context, "num_predict": prediction,
+                        "temperature": 0.2, "top_p": 0.85},
+            "messages": [*messages[:-1], message] if len(messages) > 1 else [message],
+        }
+        try:
+            response = requests.post(base + "/api/chat", json=payload, timeout=(10, timeout))
+            response.raise_for_status()
+            body = response.json().get("message", {})
+            answer = str(body.get("content") or "").strip()
+            if answer:
+                return candidate, answer
+            thinking_chars = len(str(body.get("thinking") or ""))
+            failures.append(f"{candidate}: empty final answer (thinking field {thinking_chars} characters)")
+        except Exception as exc:
+            failures.append(f"{candidate}: {type(exc).__name__}: {exc}")
+    raise RuntimeError("No installed Ollama model returned a final answer. " + " | ".join(failures))
+
+
+@app.post("/api/llm/test")
+def llm_test(user: User = Depends(current_user)):
+    """Test actual model generation, not just the Ollama tags endpoint."""
+    model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
+    try:
+        used_model, reply = _ollama_chat_text(
+            [{"role": "system", "content": "You are a connection test. Reply exactly with READY."},
+             {"role": "user", "content": "Return the word READY and nothing else."}],
+            model=model, num_ctx=1024, num_predict=32, timeout=120, allow_fallback=True)
+        preferred_model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
+        message = (f"The selected model {used_model} generated a live response." if used_model == preferred_model
+                   else f"The selected model could not complete the test; backup model {used_model} generated a live response.")
+        return {"available": True, "model": used_model, "preferred_model": preferred_model,
+                "used_fallback": used_model != preferred_model, "reply": reply[:120], "message": message}
+    except Exception as exc:
+        raise HTTPException(503, f"Ollama is reachable only if /api/tags responds; live model generation failed: {exc}") from exc
 
 
 def build_facts_only_report(facts: dict, reason: str = "") -> str:
@@ -1337,33 +1434,17 @@ def llm_report(db: Session = Depends(get_db), user: User = Depends(current_user)
             "Nearby pipelines, rain or other context do not prove the cause of a pothole.",
             "The rule-based outlook is not a trained predictive model or an engineering guarantee.",
             "AI suggestions and citizen reports require human verification."]}
-    base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
-    if not ollama_is_enabled():
-        reason = "Ollama is disabled because the Colab launcher did not verify a model response."
-        return {"available": False, "report_mode": "facts-only fallback", "model": model,
-                "report": build_facts_only_report(facts, reason), "error": reason, "facts_used": facts}
-    try:
-        tags_response = requests.get(base + "/api/tags", timeout=5)
-        tags_response.raise_for_status()
-        installed = [m.get("name", "") for m in tags_response.json().get("models", [])]
-        if model not in installed and (model + ":latest") not in installed:
-            raise RuntimeError(f"Configured model '{model}' is not installed. Installed: {', '.join(installed) or 'none'}")
-        response = requests.post(base + "/api/chat", json={"model": model, "stream": False, "think": False,
-            "options": {"num_ctx": 8192, "temperature": 0.25, "num_predict": 2600},
-            "messages": [
-                {"role": "system", "content": "You are a careful municipal infrastructure analyst writing for an educated non-expert. Produce a detailed, plain-English executive report with clear headings: Executive overview; Road condition now; Defects and citizen reports; Weather recently and next 7 days; Field devices and vibration findings; Maintenance and likely near-term outlook; Location context and utility layers; Recommended actions; Data quality and limitations. Explain what every metric means. Use only supplied facts. Never invent averages, exact forecasts, causation, defect depth, budgets or predictions. Clearly label simulated data and synthetic illustrative SVG evidence; distinguish those illustrations from real uploaded street photographs. Say when data is missing. Do not call a low-confidence AI prediction a confirmed pothole. Weather history is reanalysis and forecast is model output."},
-                {"role": "user", "content": "Write a thorough report for a normal reader using this JSON. Include actual values and units where present. Explain implications and limitations without overstating: " + json.dumps(facts, ensure_ascii=False)}]}, timeout=240)
-        response.raise_for_status()
-        report_text = response.json().get("message", {}).get("content", "").strip()
-        if not report_text:
-            raise RuntimeError("Ollama returned an empty report")
-        return {"available": True, "report_mode": "Ollama AI report", "model": model, "report": report_text, "facts_used": facts}
-    except Exception as exc:
-        reason = str(exc)
-        return {"available": False, "report_mode": "facts-only fallback", "model": model,
-            "report": build_facts_only_report(facts, reason),
-            "error": reason, "facts_used": facts}
+    # Use the same tested Ollama path as area and route reports. The previous
+    # implementation called /api/chat directly and could fail on empty Qwen
+    # final-content responses without trying an installed backup model.
+    facts["weather_context"] = _report_weather_brief(center_lat, center_lon)
+    return _local_report_from_facts(
+        facts,
+        "Karachi road network executive report",
+        "Write a city-wide briefing. Clearly separate assessed roads from roads with insufficient observations. "
+        "Discuss positive-condition roads as well as problem areas. Include the supplied 365-day weather pattern, "
+        "the next 7-day forecast, repair history, citizen reports, evidence provenance and actionable priorities.",
+    )
 
 
 def _report_weather_brief(latitude: float, longitude: float):
@@ -1404,42 +1485,29 @@ def _local_report_from_facts(facts: dict, title: str, extra_instructions: str = 
         return {"available": False, "report_mode": "facts-only fallback", "model": model,
                 "report": build_facts_only_report(facts, reason), "error": reason, "facts_used": facts}
     try:
-        tags = requests.get(base + "/api/tags", timeout=8)
-        tags.raise_for_status()
-        installed = [m.get("name", "") for m in tags.json().get("models", [])]
-        if model not in installed and (model + ":latest") not in installed:
-            raise RuntimeError(f"Configured model '{model}' is not installed. Installed: {', '.join(installed) or 'none'}")
         system_prompt = (
             "You are a senior road-infrastructure analyst writing for a normal citizen and city manager. "
-            "Write a polished, easy-to-read executive report in Markdown. Start with a 3–5 sentence executive summary. "
-            "Use clear numbered headings, short paragraphs, bullet lists, and a compact table only when helpful. "
-            "Explain technical words in simple language. Include all useful supplied figures, units, counts, dates, road names, "
-            "condition scores, defects, repair records, inspection and vibration findings, utility layers and weather context. "
-            "Explain what is good, what is concerning, what needs checking, and what should happen next. "
-            "Compare the area or route against the full dataset only when comparison figures are supplied. "
-            "Use the monthly climate summary to describe seasonal temperature and rainfall patterns; do not invent missing months. "
-            "Include current conditions and next-seven-day forecast when supplied. Explain 30/90-day score scenarios only if supplied, "
-            "and never present simple scenarios as guaranteed predictions. Mark synthetic/demo records clearly. "
-            "Do not claim correlation is proven cause. Do not call citizen submissions confirmed defects. "
-            "Do not invent averages, observations, budgets, weather, measurements, confidence, dates or causal explanations. "
-            "If data is absent, say 'Not available in the current records'. End with 'Data quality and limitations'. "
-            + extra_instructions
+            "Write a polished, easy-to-read executive report in Markdown. Begin with a 3–5 sentence executive summary. "
+            "Use clear headings, short paragraphs, concise bullets and a small table only when it helps. "
+            "Explain technical terms in simple English. Cover useful supplied facts: roads, condition scores, defects, "
+            "citizen reports, inspection activity, vibration events, repairs, utility layers and weather. "
+            "Explain what is good, concerning, unknown and what should happen next. Describe monthly climate patterns "
+            "only from supplied monthly values. Include the 7-day forecast when supplied. Mark synthetic/demo records. "
+            "A citizen report is not a confirmed defect. Nearby rainfall or utility lines do not prove the cause of damage. "
+            "Do not invent missing measurements, averages, budgets, dates or causal explanations. Say 'Not available in the current records' "
+            "when a value is missing. End with a Data quality and limitations section. " + extra_instructions
         )
-        response = requests.post(base + "/api/chat", json={
-            "model": model, "stream": False, "think": False,
-            "options": {"num_ctx": 12288, "temperature": 0.25, "num_predict": 3200},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Write the report titled: {title}. Use only the following project facts:\n" + json.dumps(facts, ensure_ascii=False)}
-            ]}, timeout=300)
-        response.raise_for_status()
-        body = response.json().get("message", {})
-        report_text = (body.get("content") or "").strip()
-        if not report_text:
-            report_text = (body.get("thinking") or "").strip()
-        if not report_text:
-            raise RuntimeError("Ollama returned an empty report")
-        return {"available": True, "report_mode": "Ollama AI report", "model": model,
+        # Keep the prompt compact and the context bounded for common Colab GPUs.
+        facts_json = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Write the report titled: {title}. Use only the following project facts:\n" + facts_json}
+        ]
+        used_model, report_text = _ollama_chat_text(
+            messages, model=model,
+            num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "8192")),
+            num_predict=2400, timeout=420, allow_fallback=True)
+        return {"available": True, "report_mode": "Ollama AI report", "model": used_model,
                 "report": report_text, "facts_used": facts}
     except Exception as exc:
         reason = str(exc)
@@ -1648,17 +1716,14 @@ def llm_image_review(file: UploadFile = File(...), user: User = Depends(current_
               "Do not invent GPS, depth, dimensions, cause, or engineering severity. If uncertain, say so. "
               "This is a triage suggestion, not a confirmed defect.")
     try:
-        response = requests.post(base + "/api/chat", json={"model": model, "stream": False, "think": False,
-            "options": {"num_ctx": 4096, "temperature": 0.2},
-            "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(raw).decode("ascii")]}]}, timeout=180)
-        response.raise_for_status()
-        answer = response.json().get("message", {}).get("content", "").strip()
-        if not answer:
-            raise RuntimeError("Ollama returned an empty vision response even with thinking disabled")
-        return {"available": True, "model": model, "review": answer,
+        encoded = base64.b64encode(raw).decode("ascii")
+        used_model, answer = _ollama_chat_text(
+            [{"role": "user", "content": prompt}], model=model, images=[encoded],
+            num_ctx=4096, num_predict=1200, timeout=300, allow_fallback=True)
+        return {"available": True, "model": used_model, "review": answer,
                 "warning": "Vision-language output can miss defects or misread visual patterns. A field inspector must verify it."}
     except Exception as exc:
-        raise HTTPException(503, f"Ollama image review failed. Check that a vision-capable model is installed: {exc}") from exc
+        raise HTTPException(503, f"Ollama image review failed. Check /content/ollama-server.log. Details: {exc}") from exc
 
 
 # ---------- Optional vision model integration ----------

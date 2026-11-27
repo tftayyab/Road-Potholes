@@ -798,6 +798,13 @@ def test_ollama_vision_request_disables_qwen_thinking(monkeypatch):
         captured.update({"url": url, "json": json, "timeout": timeout})
         return FakeResponse()
 
+    class FakeTagsResponse:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"models": [{"name": "qwen3.5:4b"}]}
+
+    monkeypatch.setattr(main_module.requests, "get", lambda url, timeout=None: FakeTagsResponse())
     monkeypatch.setattr(main_module.requests, "post", fake_post)
     with TestClient(app) as client:
         login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
@@ -910,3 +917,102 @@ def test_route_report_uses_selected_route_and_corridor_weather(monkeypatch):
         assert facts["weather_context"]["history"]["monthly_summary"]
         assert facts["report_scope"]["weather_archive_days"] == 365
         assert "monthly weather" in captured["instructions"]
+
+
+def test_ollama_live_test_endpoint_returns_real_model_test_result(monkeypatch):
+    import app.main as main_module
+    monkeypatch.setenv("OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3.5:9b")
+    monkeypatch.setattr(main_module, "_ollama_chat_text", lambda messages, **kwargs: ("qwen3.5:9b", "READY"))
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        response = client.post("/api/llm/test", headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.json()["available"] is True
+        assert response.json()["model"] == "qwen3.5:9b"
+        assert response.json()["reply"] == "READY"
+
+
+def test_ollama_chat_uses_installed_backup_when_primary_returns_empty(monkeypatch):
+    import app.main as main_module
+    monkeypatch.setenv("OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3.5:9b")
+    monkeypatch.setenv("OLLAMA_FALLBACK_MODELS", "qwen3.5:4b,qwen3.5:2b")
+    captured = []
+
+    class TagsResponse:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"models": [{"name": "qwen3.5:9b"}, {"name": "qwen3.5:4b"}]}
+
+    class ChatResponse:
+        def __init__(self, model):
+            self.model = model
+        def raise_for_status(self):
+            return None
+        def json(self):
+            if self.model == "qwen3.5:9b":
+                return {"message": {"content": "", "thinking": "reasoning without a final answer"}}
+            return {"message": {"content": "Backup model generated the report."}}
+
+    monkeypatch.setattr(main_module.requests, "get", lambda url, timeout=None: TagsResponse())
+    def fake_post(url, json=None, timeout=None):
+        captured.append(json)
+        return ChatResponse(json["model"])
+    monkeypatch.setattr(main_module.requests, "post", fake_post)
+
+    used_model, answer = main_module._ollama_chat_text(
+        [{"role": "user", "content": "Write a short report."}],
+        model="qwen3.5:9b", num_ctx=4096, num_predict=128, timeout=3,
+        allow_fallback=True,
+    )
+    assert used_model == "qwen3.5:4b"
+    assert answer == "Backup model generated the report."
+    assert [item["model"] for item in captured] == ["qwen3.5:9b", "qwen3.5:4b"]
+    assert all(item["think"] is False for item in captured)
+
+
+def test_legacy_dashboard_report_uses_shared_ollama_generation_path(monkeypatch):
+    import app.main as main_module
+    captured = {}
+    monkeypatch.setattr(main_module, "_report_weather_brief", lambda lat, lon: {
+        "source": "Open-Meteo", "history": {"monthly_summary": [{"month": "January", "rain_mm": 4}]},
+        "next_7_days": {"daily": {}},
+    })
+    def fake_report(facts, title, extra_instructions=""):
+        captured.update({"facts": facts, "title": title, "instructions": extra_instructions})
+        return {"available": True, "report_mode": "Ollama AI report", "model": "qwen3.5:4b",
+                "report": "Report from shared model helper", "facts_used": facts}
+    monkeypatch.setattr(main_module, "_local_report_from_facts", fake_report)
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        response = client.post("/api/llm/report", headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.json()["report"] == "Report from shared model helper"
+        assert captured["facts"]["weather_context"]["history"]["monthly_summary"]
+        assert "city-wide briefing" in captured["instructions"]
+
+
+
+def test_ollama_status_accepts_a_configured_backup_when_primary_is_missing(monkeypatch):
+    import app.main as main_module
+    monkeypatch.setenv("OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3.5:9b")
+    monkeypatch.setenv("OLLAMA_FALLBACK_MODELS", "qwen3.5:4b,qwen3.5:2b")
+    class TagsResponse:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"models": [{"name": "qwen3.5:4b"}]}
+    monkeypatch.setattr(main_module.requests, "get", lambda url, timeout=None: TagsResponse())
+    with TestClient(app) as client:
+        response = client.get("/api/llm/status")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["configured"] is True
+        assert payload["selected_model_installed"] is False
+        assert payload["fallback_models"] == ["qwen3.5:4b"]
+        assert "backup model" in payload["message"].lower()

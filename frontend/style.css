@@ -145,3 +145,157 @@
 .map-exit-button{background:#eff8f5!important;box-shadow:0 4px 14px #1c55401a}
 @media(max-width:900px){.sample-utility-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.healthy-road-list{grid-template-columns:1fr}.ai-report-section{padding:13px}}
 @media(max-width:760px){.ignore-map-picker .leaflet-map{height:330px;min-height:300px}.ignore-map-coordinates{align-items:flex-start;flex-direction:column}.sample-utility-grid{grid-template-columns:1fr}.ai-report-section{grid-template-columns:27px minmax(0,1fr);gap:9px;padding:12px}.ai-report-section-number{width:26px;height:26px;border-radius:7px}.ai-report-section h4{font-size:12px}.ai-report-section p,.ai-report-section li{font-size:9px}.healthy-road-item{flex-wrap:wrap}.healthy-road-item>div{flex-basis:calc(100% - 30px)}.healthy-road-item .text-btn{margin-left:auto}.map-exit-button{min-height:34px}}
+
+
+/* Citizen report map picker */
+.citizen-location-picker{display:grid;gap:9px;margin:8px 0 2px}
+.citizen-location-picker .leaflet-map{height:285px;min-height:245px;width:100%;border:1px solid #e1e9e8;border-radius:12px;z-index:1}
+.citizen-map-instruction{display:flex;align-items:flex-start;gap:10px;padding:11px 12px;border:1px solid #dbece6;border-radius:10px;background:#f2faf6;color:#4c7066}
+.citizen-map-instruction>svg{flex:none;color:#118b75;margin-top:1px}
+.citizen-map-instruction>div{display:grid;gap:3px}
+.citizen-map-instruction b{font-size:10px;color:#2f6258}
+.citizen-map-instruction span{font-size:9px;line-height:1.5;color:#78918a}
+.citizen-map-coordinates{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid #edf1f1;border-radius:8px;background:#fafcfc}
+.citizen-map-coordinates>span{display:grid;gap:3px}
+.citizen-map-coordinates b{font-size:9px;color:#49606b}
+.citizen-map-coordinates small{font-size:8px;color:#87979f}
+
+/* AI Copilot: refined report studio layout */
+.copilot-page{gap:16px}
+.copilot-hero{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(250px,.75fr);gap:24px;align-items:stretch;padding:28px 30px;border-radius:18px;overflow:hidden;position:relative;color:#f5fbfa;background:radial-gradient(circle at 84% 10%,#27766c 0,transparent 36%),linear-gradient(118deg,#102b3d 0%,#174b54 60%,#126858 100%);box-shadow:0 15px 40px #123e3b24}
+.copilot-hero:after{content:"";position:absolute;width:340px;height:340px;right:21%;top:-230px;border:1px solid #ffffff20;border-radius:50%;box-shadow:0 0 0 32px #ffffff09,0 0 0 68px #ffffff06;pointer-events:none}
+.copilot-hero-copy,.copilot-hero-side{position:relative;z-index:1}
+.copilot-kicker{display:flex;align-items:center;gap:8px;color:#8de4ce;font-size:9px;font-weight:800;letter-spacing:.16em}
+.copilot-kicker span{margin-left:4px;padding:4px 7px;border:1px solid #8de4ce45;border-radius:20px;color:#b6f2e3;font-size:7px;letter-spacing:.12em}
+.copilot-hero h1{font:800 clamp(30px,3.2vw,43px)/1.05 Manrope,sans-serif;letter-spacing:-.055em;margin:17px 0 10px;color:#f7fcfb}
+.copilot-hero h1 em{font-style:normal;color:#64dfbd}
+.copilot-hero-copy>p{max-width:640px;color:#c0d8d7;font-size:11px;line-height:1.8;margin:0}
+.copilot-promise{display:flex;flex-wrap:wrap;gap:13px;margin-top:20px}
+.copilot-promise span{display:flex;align-items:center;gap:6px;color:#b8ded7;font-size:9px}
+.copilot-promise svg{color:#65d9b8}
+.copilot-hero-side{display:grid;align-content:center;gap:12px;padding:15px;border:1px solid #ffffff22;border-radius:13px;background:#ffffff0d;backdrop-filter:blur(7px)}
+.copilot-model-pill{display:flex;align-items:center;gap:10px;padding:11px;border:1px solid #ffffff20;border-radius:10px;background:#0b2c3c65}
+.copilot-model-pill>i{width:9px;height:9px;border-radius:50%;background:#f0b85d;box-shadow:0 0 0 4px #f0b85d20;flex:none}
+.copilot-model-pill>i.is-online{background:#52d8ae;box-shadow:0 0 0 4px #52d8ae20}
+.copilot-model-pill>i.is-offline{background:#f08b8b;box-shadow:0 0 0 4px #f08b8b20}
+.copilot-model-pill>div{display:grid;gap:3px;min-width:0}
+.copilot-model-pill small{color:#88c4b9;font-size:7px;font-weight:800;letter-spacing:.13em}
+.copilot-model-pill b{color:#f2faf8;font-size:11px;overflow-wrap:anywhere}
+.copilot-model-pill span{color:#b0cbc8;font-size:8px;line-height:1.4}
+.copilot-hero-stat{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.copilot-hero-stat>div{display:grid;gap:4px;padding:11px;border-radius:9px;background:#ffffff0d}
+.copilot-hero-stat small{font-size:7px;letter-spacing:.12em;color:#91c9bf;font-weight:800}
+.copilot-hero-stat b{font:800 19px Manrope;color:#fff}
+.copilot-hero-note{font-size:8px;line-height:1.55;color:#b2cfca;padding:0 2px}
+.copilot-workspace{display:grid;grid-template-columns:minmax(320px,390px) minmax(0,1fr);align-items:start;gap:16px}
+.copilot-builder,.copilot-output{border-radius:14px;padding:20px}
+.copilot-builder{display:grid;gap:12px;box-shadow:0 5px 24px #1b3b4d08}
+.copilot-builder .panel-head{padding-bottom:13px;border-bottom:1px solid #edf1f2;margin-bottom:2px}
+.copilot-builder .panel-head h3{font-size:14px}
+.copilot-builder label{font-size:9px;font-weight:700;color:#556c77}
+.copilot-builder input,.copilot-builder select,.copilot-builder textarea{border-radius:8px;border-color:#e2e9e9;padding:10px 11px;background:#fbfdfd;font-size:10px}
+.copilot-builder input:focus,.copilot-builder select:focus,.copilot-builder textarea:focus{outline:2px solid #b8e5d8;border-color:#80c9b5;background:white}
+.copilot-builder .area-road-select{border-radius:10px;background:#f8fbfa;border:1px solid #e9f0ee;padding:9px}
+.copilot-builder .report-filter-grid{gap:10px}
+.copilot-model-check{display:flex;align-items:center;gap:9px;padding:10px;border:1px solid #e6eeec;border-radius:10px;background:#f8fbfa}
+.copilot-model-copy{display:grid;gap:3px;min-width:0;flex:1}
+.copilot-model-copy b{font-size:9px;color:#3b5360}
+.copilot-model-copy span{font-size:8px;line-height:1.4;color:#82949b}
+.copilot-test-button{padding:8px 10px;font-size:8px;flex:none}
+.copilot-test-result{display:grid;gap:5px;padding:10px 12px;border-radius:9px;font-size:9px;line-height:1.5}
+.copilot-test-result.success{background:#eff9f4;border:1px solid #d5eee2;color:#34715c}
+.copilot-test-result.failure{background:#fff4f2;border:1px solid #f2d9d4;color:#9c5148}
+.copilot-test-result span{overflow-wrap:anywhere}
+.copilot-test-result code{font-size:8px;padding:5px 7px;border-radius:6px;background:#ffffffa8;white-space:pre-wrap}
+.copilot-output{min-height:660px;box-shadow:0 5px 24px #1b3b4d08}
+.copilot-output .panel-head{padding-bottom:14px;border-bottom:1px solid #edf1f2}
+.copilot-output .panel-head h3{font-size:16px;color:#2e4654}
+.copilot-output .panel-head p{font-size:9px;max-width:520px;line-height:1.5}
+.copilot-empty{min-height:500px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:35px;gap:11px}
+.copilot-empty-icon{width:56px;height:56px;display:grid;place-items:center;border-radius:16px;background:linear-gradient(145deg,#e4f5ef,#edf8f5);color:#128d76;box-shadow:0 8px 20px #158e7620}
+.copilot-empty>b{font:800 16px Manrope;color:#344d5b}
+.copilot-empty>span{max-width:400px;font-size:10px;line-height:1.7;color:#84959e}
+.copilot-empty-steps{display:flex;gap:7px;flex-wrap:wrap;justify-content:center;margin-top:8px}
+.copilot-empty-steps span{padding:7px 9px;border:1px solid #e8efed;border-radius:20px;background:#fafcfb;color:#789087;font-size:8px;font-weight:700}
+.copilot-report-tools{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 11px;border:1px solid #e2efe9;border-radius:9px;background:#f5faf7}
+.copilot-report-tools>span{display:flex;align-items:center;gap:6px;font-size:8px;color:#4b806a;font-weight:700}
+.copilot-report-tools svg{color:#1b9a7d}
+.ai-report-document{gap:10px}
+.ai-report-section{grid-template-columns:36px minmax(0,1fr);padding:17px 18px;border-radius:12px;box-shadow:none;background:#fff}
+.ai-report-section.lead{background:linear-gradient(135deg,#eff9f5,#fff 78%);border-color:#d7ede4}
+.ai-report-section h4{font-size:13px;margin:3px 0 10px;color:#2c4856}
+.ai-report-section p,.ai-report-section li{font-size:11px;line-height:1.85;color:#5d707b}
+.ai-report-section ul{gap:6px}
+.ai-report-section-number{width:32px;height:32px}
+.copilot-output .report-facts-details{margin-top:14px}
+@media(max-width:1050px){.copilot-workspace{grid-template-columns:minmax(280px,340px) minmax(0,1fr)}.copilot-hero{grid-template-columns:1fr minmax(230px,.7fr)}}
+@media(max-width:760px){.copilot-hero{grid-template-columns:1fr;padding:21px;gap:17px}.copilot-hero h1{font-size:34px}.copilot-workspace{grid-template-columns:1fr}.copilot-output{min-height:400px}.copilot-empty{min-height:280px;padding:25px 12px}.copilot-builder,.copilot-output{padding:14px}.citizen-location-picker .leaflet-map{height:260px;min-height:230px}.citizen-map-coordinates{align-items:flex-start;flex-direction:column}.copilot-report-tools{align-items:flex-start;flex-direction:column}}
+
+/* Citizen photo evidence: keep the map picker visually attached to the upload. */
+.citizen-photo-location-card{display:grid;gap:12px;padding:15px;border:1px solid #dce9e5;border-radius:14px;background:linear-gradient(180deg,#f7fbf9 0%,#fff 100%)}
+.citizen-photo-location-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.citizen-photo-location-heading>div{display:grid;gap:5px}
+.citizen-photo-location-heading b{font-size:13px;color:#294a4b}
+.citizen-photo-location-heading span{font-size:11px;line-height:1.55;color:#71858a;max-width:520px}
+.citizen-photo-location-card .citizen-location-picker{margin:2px 0 0}
+.citizen-photo-location-card .citizen-map-instruction b{font-size:12px}
+.citizen-photo-location-card .citizen-map-instruction span{font-size:11px}
+.citizen-photo-location-card .citizen-location-picker .leaflet-map{height:300px}
+
+/* AI Copilot readability pass: comfortable type sizes, clear hierarchy and calmer workspace. */
+.copilot-page{gap:20px}
+.copilot-hero{grid-template-columns:minmax(0,1.55fr) minmax(280px,.75fr);gap:30px;padding:34px 36px;border-radius:20px;background:radial-gradient(circle at 86% 8%,#2f897a 0,transparent 37%),linear-gradient(118deg,#102c3c 0%,#174b53 58%,#126858 100%);box-shadow:0 18px 46px #123e3b20}
+.copilot-kicker{font-size:11px;letter-spacing:.14em}
+.copilot-kicker span{font-size:9px;padding:5px 9px}
+.copilot-hero h1{font-size:clamp(38px,4.1vw,54px);margin:20px 0 13px}
+.copilot-hero-copy>p{font-size:14px;line-height:1.75;max-width:660px}
+.copilot-promise{gap:17px;margin-top:24px}
+.copilot-promise span{font-size:11px}
+.copilot-hero-side{gap:14px;padding:18px;border-radius:15px}
+.copilot-model-pill{padding:14px;gap:12px}
+.copilot-model-pill>i{width:10px;height:10px}
+.copilot-model-pill small{font-size:9px}
+.copilot-model-pill b{font-size:14px}
+.copilot-model-pill span{font-size:11px}
+.copilot-hero-stat{gap:10px}
+.copilot-hero-stat>div{padding:13px}
+.copilot-hero-stat small{font-size:9px}
+.copilot-hero-stat b{font-size:24px}
+.copilot-hero-note{font-size:11px;line-height:1.65}
+.copilot-workspace{grid-template-columns:minmax(340px,420px) minmax(0,1fr);gap:18px}
+.copilot-builder,.copilot-output{padding:23px;border-radius:16px}
+.copilot-builder{gap:15px}
+.copilot-builder .panel-head h3{font-size:17px}
+.copilot-builder .panel-head p,.copilot-output .panel-head p{font-size:12px;line-height:1.6}
+.copilot-builder label{font-size:12px;gap:7px}
+.copilot-builder input,.copilot-builder select,.copilot-builder textarea{font-size:13px;padding:12px 13px;min-height:43px;border-radius:9px}
+.copilot-builder .muted-small,.copilot-builder .muted-text{font-size:11px;line-height:1.65}
+.copilot-builder .area-road-select{padding:12px}
+.copilot-builder .area-road-actions{font-size:11px}
+.copilot-builder .area-road-checkbox b{font-size:12px}
+.copilot-builder .area-road-checkbox small{font-size:10px}
+.copilot-builder .area-road-checkbox strong{font-size:13px}
+.copilot-builder .text-btn{font-size:11px}
+.copilot-model-check{gap:11px;padding:12px;border-radius:11px}
+.copilot-model-copy b{font-size:12px}
+.copilot-model-copy span{font-size:10px;line-height:1.5}
+.copilot-test-button{padding:9px 12px;font-size:10px}
+.copilot-test-result{font-size:11px;padding:12px 14px;line-height:1.6}
+.copilot-test-result code{font-size:10px}
+.copilot-output{min-height:700px}
+.copilot-output .panel-head h3{font-size:19px}
+.copilot-empty{min-height:560px;gap:14px}
+.copilot-empty>b{font-size:19px}
+.copilot-empty>span{font-size:13px;line-height:1.75;max-width:460px}
+.copilot-empty-steps span{font-size:10px;padding:8px 11px}
+.copilot-report-tools{padding:12px 14px}
+.copilot-report-tools>span{font-size:10px}
+.ai-report-document{gap:13px}
+.ai-report-section{grid-template-columns:40px minmax(0,1fr);padding:19px 21px;border-radius:13px}
+.ai-report-section h4{font-size:16px;line-height:1.4;margin:2px 0 10px}
+.ai-report-section p,.ai-report-section li{font-size:13px;line-height:1.8;color:#536873}
+.ai-report-section ul{gap:8px}
+.ai-report-section-number{width:35px;height:35px;font-size:12px}
+.copilot-output .report-facts-details summary{font-size:12px}
+@media(max-width:1100px){.copilot-workspace{grid-template-columns:minmax(300px,370px) minmax(0,1fr)}.copilot-hero{grid-template-columns:1fr minmax(250px,.75fr)}}
+@media(max-width:760px){.copilot-hero{grid-template-columns:1fr;padding:23px;gap:18px}.copilot-hero h1{font-size:38px}.copilot-hero-copy>p{font-size:13px}.copilot-workspace{grid-template-columns:1fr}.copilot-builder,.copilot-output{padding:16px}.copilot-output{min-height:420px}.copilot-empty{min-height:300px;padding:24px 12px}.ai-report-section{grid-template-columns:32px minmax(0,1fr);padding:15px}.ai-report-section p,.ai-report-section li{font-size:12px}.citizen-photo-location-card{padding:11px}.citizen-photo-location-card .citizen-location-picker .leaflet-map{height:255px;min-height:230px}}

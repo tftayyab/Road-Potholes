@@ -89,3 +89,10 @@ Qwen3.5 is a thinking-capable model. The launcher and backend use the top-level 
 The current Colab launcher builds the UI with a relative API base and serves the SPA, API and demo evidence from the same FastAPI process. It uses one Cloudflare Quick Tunnel, then checks the public URL response before displaying a successful dashboard link. This replaces the earlier two-tunnel setup, where a local frontend smoke test could pass even though the public UI tunnel had not been verified.
 
 Qwen3.5 is a thinking-capable model. The launcher and backend use the top-level `think: false` field on Ollama native `/api/chat` requests so the final response is placed in `message.content`. A model is enabled in the application only after the launcher receives a non-empty test answer.
+
+
+### Ollama live-generation verification
+
+The launcher starts `ollama serve`, pulls the GPU-selected Qwen3.5 vision-language model, and installs a smaller backup model when available. After the FastAPI backend starts, it logs in as the temporary admin and calls the protected `/api/llm/test` endpoint. This verifies the same backend-to-Ollama path used by reports and image review. A simple `/api/tags` response only proves that Ollama is reachable and a model tag is installed; it does not prove that generation succeeds. The Copilot screen also has a **Test model** button.
+
+Diagnostic logs: `/content/ollama-install.log`, `/content/ollama-server.log`, and `/content/sri-backend.log`. Do not share the database URL, GitHub token or admin password when sharing logs.

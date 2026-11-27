@@ -96,6 +96,28 @@ function MapFocusEffect({ focusTarget }) {
   return null;
 }
 
+
+function CitizenLocationPicker({graph, latitude, longitude, onPick, purpose='report'}) {
+  const nodes = graph?.nodes || [];
+  const nodeById = useMemo(() => Object.fromEntries(nodes.map(n => [n.id, n])), [nodes]);
+  const lat = Number(latitude);
+  const lon = Number(longitude);
+  const centre = [Number.isFinite(lat) ? lat : 24.8615, Number.isFinite(lon) ? lon : 67.0099];
+  return <div className="citizen-location-picker">
+    <div className="citizen-map-instruction"><MapPin size={16}/><div><b>{purpose==='photo'?'Pin where this photo was taken':'Choose the exact place on the map'}</b><span>{purpose==='photo'?'Click or tap the road location shown in the photo. This location is saved with the photo evidence and the citizen report.':'Click or tap the map where the road issue is located. The pin and coordinates will update automatically.'}</span></div></div>
+    <MapContainer center={centre} zoom={14} scrollWheelZoom className="leaflet-map" preferCanvas>
+      <MapCenterOnChange center={centre}/>
+      <MapClickPicker onPick={onPick}/>
+      <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"/>
+      {(graph?.edges||[]).map((edge,index)=>{const a=nodeById[edge.from],b=nodeById[edge.to];if(!a||!b)return null;return <Polyline key={edge.road_id||index} positions={edge.geometry?.length?edge.geometry:[[a.latitude,a.longitude],[b.latitude,b.longitude]]} pathOptions={{color:'#8aa6a4',weight:2.5,opacity:.5}}/>})}
+      <CircleMarker center={centre} radius={9} pathOptions={{color:'#fff',weight:3,fillColor:'#0e9b82',fillOpacity:1}}>
+        <Popup><b>Selected report location</b><br/>{centre[0].toFixed(6)}, {centre[1].toFixed(6)}</Popup>
+      </CircleMarker>
+    </MapContainer>
+    <div className="citizen-map-coordinates"><span><b>Selected coordinates</b><small>Latitude {centre[0].toFixed(6)} · Longitude {centre[1].toFixed(6)}</small></span><Badge tone="success">Pin selected</Badge></div>
+  </div>;
+}
+
 function MapClickPicker({ onPick }) {
   useMapEvents({ click(event) { onPick(event.latlng.lat, event.latlng.lng); } });
   return null;
@@ -320,10 +342,11 @@ function SecurePhoto({ path }) {
   return src ? <img className="citizen-photo" src={src} alt="Uploaded road condition evidence" loading="lazy"/> : null;
 }
 
-function CitizenPage({reports,refresh,onNotify,user,onReportMap}) {
+function CitizenPage({reports,refresh,onNotify,user,onReportMap,graph}) {
   const canReview=['super_admin','official','inspector'].includes(user?.role);
   const [form,setForm]=useState({defect_type:'Pothole',description:'',latitude:'24.8615',longitude:'67.0099',photo_url:null});
   const [loading,setLoading]=useState(false); const [photoBusy,setPhotoBusy]=useState(false); const [photoPreview,setPhotoPreview]=useState('');
+  function chooseReportLocation(latitude,longitude){setForm(prev=>({...prev,latitude:latitude.toFixed(6),longitude:longitude.toFixed(6)}));}
   async function uploadPhoto(file){
     if(!file)return;
     const body=new FormData(); body.append('file',file);
@@ -356,9 +379,12 @@ function CitizenPage({reports,refresh,onNotify,user,onReportMap}) {
           <label>Damage category<select value={form.defect_type} onChange={e=>setForm({...form,defect_type:e.target.value})}>{['Pothole','Longitudinal crack','Transverse crack','Alligator cracking','Rough surface','Flooding / water accumulation','Raised manhole','Other'].map(x=><option key={x}>{x}</option>)}</select></label>
           <label>What did you notice?<textarea rows="4" value={form.description} onChange={e=>setForm({...form,description:e.target.value})} placeholder="Describe the road issue and nearby landmark…"/></label>
           <div className="form-grid"><label>Latitude<input type="number" step="any" value={form.latitude} onChange={e=>setForm({...form,latitude:e.target.value})} required/></label><label>Longitude<input type="number" step="any" value={form.longitude} onChange={e=>setForm({...form,longitude:e.target.value})} required/></label></div>
-          <label>Road photo (JPEG, PNG or WebP; max 8 MB)<input type="file" accept="image/jpeg,image/png,image/webp" onChange={e=>uploadPhoto(e.target.files?.[0])}/></label>
-          {photoBusy&&<div className="muted-small">Uploading photo securely…</div>}
-          {photoPreview&&<div className="photo-preview"><img src={photoPreview} alt="Selected road evidence preview"/><button type="button" className="text-btn" onClick={()=>{setForm({...form,photo_url:null});setPhotoPreview(prev=>{if(prev)URL.revokeObjectURL(prev);return ''})}}>Remove photo</button></div>}
+          <div className="citizen-photo-location-card"><div className="citizen-photo-location-heading"><div><b>Photo evidence and exact location</b><span>Upload the image, then pin the place where it was captured. Both are attached to this report.</span></div><Badge tone="info">GPS location</Badge></div>
+            <label>Road photo (JPEG, PNG or WebP; max 8 MB)<input type="file" accept="image/jpeg,image/png,image/webp" onChange={e=>uploadPhoto(e.target.files?.[0])}/></label>
+            {photoBusy&&<div className="muted-small">Uploading photo securely…</div>}
+            {photoPreview&&<div className="photo-preview"><img src={photoPreview} alt="Selected road evidence preview"/><button type="button" className="text-btn" onClick={()=>{setForm({...form,photo_url:null});setPhotoPreview(prev=>{if(prev)URL.revokeObjectURL(prev);return ''})}}>Remove photo</button></div>}
+            <CitizenLocationPicker purpose="photo" graph={graph} latitude={form.latitude} longitude={form.longitude} onPick={chooseReportLocation}/>
+          </div>
           <button className="btn primary wide" disabled={loading||photoBusy}>{loading?'Submitting…':'Submit report'} <ArrowRight size={15}/></button>
         </form>
         <div className="privacy-note"><Shield size={15}/> Photos are private to the reporter and authorised staff. This prototype does not collect reporter contact details. Avoid uploading photos containing faces or number plates.</div>
@@ -463,6 +489,8 @@ function AICopilot({onNotify,roads=[],onRoadSelect}) {
   const [busy,setBusy]=useState(false);
   const [status,setStatus]=useState(null);
   const [statusBusy,setStatusBusy]=useState(false);
+  const [modelTest,setModelTest]=useState(null);
+  const [testBusy,setTestBusy]=useState(false);
   const [scopeMode,setScopeMode]=useState('all');
   const [selectedRoadIds,setSelectedRoadIds]=useState([]);
   const [roadSearch,setRoadSearch]=useState('');
@@ -480,6 +508,12 @@ function AICopilot({onNotify,roads=[],onRoadSelect}) {
     finally{setStatusBusy(false);}
   }
   useEffect(()=>{refreshStatus()},[]);
+  async function testModel(){
+    setTestBusy(true);setModelTest(null);
+    try{const result=await api('/llm/test',{method:'POST'});setModelTest({ok:true,message:result.message||'The selected model generated a test reply.',reply:result.reply,model:result.model});onNotify('Ollama generated a live test response.');}
+    catch(e){setModelTest({ok:false,message:e.message});onNotify(`Ollama test failed: ${e.message}`,true);}
+    finally{setTestBusy(false);refreshStatus();}
+  }
   function toggleRoad(id){setSelectedRoadIds(prev=>prev.includes(id)?prev.filter(x=>x!==id):[...prev,id]);}
   async function generate(){
     if(scopeMode==='selected'&&!selectedRoadIds.length){onNotify('Select at least one road segment for an area report.',true);return;}
@@ -496,22 +530,25 @@ function AICopilot({onNotify,roads=[],onRoadSelect}) {
   const modelState=status?.configured?'Ollama ready':status?.available?'Model missing':'Ollama offline';
   const modelTone=status?.configured?'success':'warning';
   const selectedNames=roads.filter(r=>selectedRoadIds.includes(r.id)).map(r=>r.name);
-  return <div className="page-stack">
-    <SectionTitle eyebrow="LOCAL LANGUAGE MODEL" title="AI operations copilot" subtitle="Generate a readable executive report for the whole network or only the road segments you select. Reports include road evidence, defects, inspection activity, repairs and weather context." action={<Badge tone={modelTone}>{modelState}</Badge>}/>
-    <div className="ai-hero"><div className="ai-symbol"><Bot size={30}/></div><div><div className="eyebrow light">PRIVATE LOCAL INFERENCE</div><h2>Understand what is happening on the road.</h2><p>Road scores and record totals are calculated by the system. Ollama turns those facts into a clear report, explains the risks and suggests practical next steps.</p><div className="ai-tags"><span><Shield size={13}/> No paid AI API</span><span><Database size={13}/> Uses saved project records</span><span><Sparkles size={13}/> Plain-English briefing</span></div></div></div>
-    <div className="content-grid ai-layout">
-      <section className="panel ai-config-panel">
+  return <div className="page-stack copilot-page">
+    <section className="copilot-hero">
+      <div className="copilot-hero-copy"><div className="copilot-kicker"><Sparkles size={14}/> ROAD INTELLIGENCE STUDIO <span>LOCAL AI</span></div><h1>Make road data<br/><em>make sense.</em></h1><p>Turn inspections, defects, repairs and weather records into a clear briefing for decisions. Select the area, check the evidence, then generate your report.</p><div className="copilot-promise"><span><Shield size={14}/> Private local model</span><span><Database size={14}/> Grounded in project records</span><span><FileText size={14}/> Plain-language reports</span></div></div>
+      <div className="copilot-hero-side"><div className="copilot-model-pill"><i className={status?.configured?'is-online':'is-offline'}/><div><small>MODEL CONNECTION</small><b>{status?.model||'Qwen vision model'}</b><span>{status?.configured?'Model installed · test generation below':'Connection needs checking'}</span></div></div><div className="copilot-hero-stat"><div><small>ROAD SEGMENTS</small><b>{roads.length}</b></div><div><small>SELECTED</small><b>{scopeMode==='selected'?selectedRoadIds.length:'All'}</b></div></div><div className="copilot-hero-note">A status check confirms the server and model are installed. Use “Test model” to confirm that it can generate a real answer.</div></div>
+    </section>
+    <div className="copilot-workspace">
+      <section className="panel copilot-builder ai-config-panel">
         <div className="panel-head"><div><h3>Report scope and filters</h3><p>Choose the area and records to include.</p></div><SlidersHorizontal size={18}/></div>
         <label>Area to analyse<select value={scopeMode} onChange={e=>setScopeMode(e.target.value)}><option value="all">Entire available road network</option><option value="selected">Only selected road segments</option></select></label><label>Area / locality / junction search<input value={areaLabel} onChange={e=>setAreaLabel(e.target.value)} placeholder="e.g. Gulshan / PECHS / Shahrah-e-Faisal" maxLength={160}/></label><p className="muted-small">This text matches road names and junction names. For an exact boundary, select the road segments below; this demo does not create administrative area polygons automatically.</p>
         {scopeMode==='selected'&&<div className="area-road-select"><div className="area-road-search"><Search size={14}/><input value={roadSearch} onChange={e=>setRoadSearch(e.target.value)} placeholder="Search roads or junctions…"/></div><div className="area-road-actions"><span>{selectedRoadIds.length} selected</span><button className="text-btn" type="button" onClick={()=>setSelectedRoadIds(roadMatches.map(r=>r.id))}>Select shown</button><button className="text-btn" type="button" onClick={()=>setSelectedRoadIds([])}>Clear</button></div><div className="area-road-list">{roadMatches.map(road=><div className="area-road-row" key={road.id}><label className="area-road-checkbox"><input type="checkbox" checked={selectedRoadIds.includes(road.id)} onChange={()=>toggleRoad(road.id)}/><span><b>{road.name}</b><small>{road.status} • {road.length_km.toFixed(1)} km</small></span><strong>{road.condition_score==null?'—':Math.round(road.condition_score)}</strong></label><button type="button" className="text-btn" onClick={()=>onRoadSelect?.(road)}><MapPin size={13}/> Map</button></div>)}{!roadMatches.length&&<Empty title="No matching roads" text="Try a shorter name or junction ID."/>}</div>{selectedNames.length>0&&<div className="selected-road-chips">{selectedNames.slice(0,8).map(name=><Badge key={name} tone="info">{name}</Badge>)}{selectedNames.length>8&&<Badge>+{selectedNames.length-8} more</Badge>}</div>}</div>}
         <div className="form-grid report-filter-grid"><label>Road condition band<select value={roadStatus} onChange={e=>setRoadStatus(e.target.value)}>{['All','Good','Fair','Poor','Critical','Insufficient data'].map(v=><option key={v}>{v}</option>)}</select></label><label>Defect review status<select value={reviewStatus} onChange={e=>setReviewStatus(e.target.value)}>{['All','Needs review','Verified','Assigned for repair','Resolved','Rejected','Ignored by location rule','Submitted','Under review'].map(v=><option key={v}>{v}</option>)}</select></label><label>Defect category<select value={defectType} onChange={e=>setDefectType(e.target.value)}>{['All','Pothole','Longitudinal crack','Transverse crack','Alligator cracking','Rough surface','Raised manhole','Road settlement','Uneven road'].map(v=><option key={v}>{v}</option>)}</select></label><label>Incident record period<select value={period} onChange={e=>setPeriod(e.target.value)}><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="180">Last 180 days</option><option value="365">Last 365 days</option></select></label></div>
-        <div className="model-status-card"><div className={`status-dot ${status?.available?'online':'offline'}`}/><div><b>{status?.model||'qwen3.5:4b'}</b><span>{status?.configured?'Ollama server and selected model are ready':status?.available?'Ollama is running; selected model is not confirmed':(status?.message||'Ollama endpoint is not reachable')}</span></div><button className="icon-btn" onClick={refreshStatus} disabled={statusBusy} title="Refresh model status"><RefreshCw size={15}/></button></div>
+        <div className="model-status-card copilot-model-check"><div className={`status-dot ${status?.configured?'online':'offline'}`}/><div className="copilot-model-copy"><b>{status?.model||'qwen3.5:9b'}</b><span>{status?.configured?'Server reachable · model installed':(status?.message||'Ollama endpoint or model is unavailable')}</span></div><button className="btn soft copilot-test-button" onClick={testModel} disabled={testBusy||!status?.configured}>{testBusy?'Testing…':'Test model'} <Zap size={13}/></button><button className="icon-btn" onClick={refreshStatus} disabled={statusBusy} title="Refresh Ollama connection"><RefreshCw size={15} className={statusBusy?'spin':''}/></button></div>
+        {modelTest&&<div className={`copilot-test-result ${modelTest.ok?'success':'failure'}`}><b>{modelTest.ok?'Live generation test passed':'Live generation test failed'}</b><span>{modelTest.message}</span>{modelTest.reply&&<code>{modelTest.reply}</code>}</div>}
         <div className="report-generate-meta"><span><b>{scopeMode==='all'?'Whole road network':`${selectedRoadIds.length} selected road segments`}</b><small>{roadStatus==='All'?'All road conditions':roadStatus} • {defectType==='All'?'All defect categories':defectType} • {reviewStatus==='All'?'All review statuses':reviewStatus} • {period} day incident window • 365-day weather archive</small></span></div>
         <button className="btn primary wide" onClick={generate} disabled={busy||(scopeMode==='selected'&&!selectedRoadIds.length)}>{busy?'Analysing records and writing report…':'Generate area executive report'} <Sparkles size={15}/></button>
         <p className="muted-small">Weather is supplied by Open-Meteo. The report can include its previous 365 days of monthly temperature and rainfall patterns, plus a 7-day forecast. Weather history is reanalysis, not a street-level station reading. <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo.com</a>.</p>
       </section>
-      <section className="panel report-output"><div className="panel-head"><div><div className="eyebrow">REPORT DOCUMENT</div><h3>Area intelligence briefing</h3><p>Readable executive summary with supporting detail and limitations. Scope and selected filters are included in the source facts.</p></div>{reportMode&&<Badge tone={reportMode==='Ollama AI report'?'success':'warning'}>{reportMode}</Badge>}</div>
-        {report?<><ReportReader text={report}/>{reportFacts&&<details className="report-facts-details"><summary>View the data used to create this report</summary><pre>{JSON.stringify(reportFacts,null,2)}</pre></details>}</>:<div className="route-empty"><div className="empty-icon"><FileText size={22}/></div><b>Your report will appear here</b><span>Choose a road area and filters, then generate a report. It explains road condition, defect reports, weather patterns, recent inspections and maintenance recommendations.</span></div>}
+      <section className="panel copilot-output report-output"><div className="panel-head"><div><div className="eyebrow">REPORT DOCUMENT</div><h3>Area intelligence briefing</h3><p>Readable executive summary with supporting detail and limitations. Scope and selected filters are included in the source facts.</p></div>{reportMode&&<Badge tone={reportMode==='Ollama AI report'?'success':'warning'}>{reportMode}</Badge>}</div>
+        {report?<><div className="copilot-report-tools"><span><CheckCircle2 size={14}/> Report ready · {reportMode||'Report generated'}</span><button type="button" className="text-btn" onClick={()=>{navigator.clipboard?.writeText(report).then(()=>onNotify('Report copied to clipboard')).catch(()=>onNotify('Could not access clipboard',true))}}>Copy report <FileText size={13}/></button></div><ReportReader text={report}/>{reportFacts&&<details className="report-facts-details"><summary>View the data used to create this report</summary><pre>{JSON.stringify(reportFacts,null,2)}</pre></details>}</>:<div className="copilot-empty"><div className="copilot-empty-icon"><FileText size={24}/></div><b>Your briefing will appear here</b><span>Choose an area and filters on the left. Your report will explain the road condition, citizen submissions, inspection evidence, weather patterns, repairs and recommended next steps.</span><div className="copilot-empty-steps"><span>01 · Select scope</span><span>02 · Apply filters</span><span>03 · Generate briefing</span></div></div>}
       </section>
     </div>
   </div>;
@@ -660,7 +697,7 @@ function App(){
     {page==='roads'&&<RoadMapPage {...pageProps} onNavigate={go} onExit={exitMap} backLabel={pageNames[previousPageRef.current]||'previous page'}/>}
     {page==='defects'&&<DefectsPage user={user} defects={defects} roads={roads} refresh={refresh} onNotify={notify} onDefectSelect={selectDefect}/>}
     {page==='devices'&&<DevicesPage user={user} devices={devices} observations={observations} windowEvents={windowEvents} runSimulation={simulation} refresh={refresh} onNotify={notify} onSensorMap={record=>focusOnMap('sensor',record)}/>}
-    {page==='citizen'&&<CitizenPage user={user} reports={reports} refresh={refresh} onNotify={notify} onReportMap={selectCitizen}/>}
+    {page==='citizen'&&<CitizenPage user={user} reports={reports} refresh={refresh} onNotify={notify} onReportMap={selectCitizen} graph={graph}/>}
     {page==='repairs'&&<RepairsPage roads={roads} repairs={repairs} refresh={refresh} onNotify={notify} onRoadSelect={selectRoad}/>}
     {page==='coverage'&&<SurveyCoveragePage coverage={coverage} refresh={refresh} roads={roads} onRoadSelect={selectRoad}/>}
     {page==='maintenance'&&<MaintenancePage maintenance={maintenance} refresh={refresh} roads={roads} onRoadSelect={selectRoad}/>}

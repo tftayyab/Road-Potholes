@@ -265,7 +265,8 @@ try:
         server_env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
         ollama_server_log = open(ollama_server_log_path, "a", encoding="utf-8")
         server_env["OLLAMA_NUM_PARALLEL"] = "1"
-        server_env["OLLAMA_KEEP_ALIVE"] = "30m"
+        server_env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+        server_env["OLLAMA_KEEP_ALIVE"] = "10m"
         ollama_process = subprocess.Popen([ollama_executable, "serve"],
             stdout=ollama_server_log, stderr=subprocess.STDOUT, env=server_env)
         globals()["ollama_server_log"] = ollama_server_log
@@ -331,6 +332,24 @@ try:
             model_errors.append(f"{candidate}: {exc}")
     if not model_ready:
         raise RuntimeError("No Qwen3.5 model could be pulled and tested. " + " | ".join(model_errors))
+
+    # Keep a smaller, vision-capable backup model installed. The app will use it only
+    # when the primary 9B model cannot complete a report or image review.
+    backup_model = "qwen3.5:4b" if vram_free_gb >= 6 else "qwen3.5:2b" if vram_free_gb >= 3 else "qwen3.5:0.8b"
+    if backup_model != model:
+        current_tags = requests.get("http://127.0.0.1:11434/api/tags", timeout=10).json().get("models", [])
+        current_names = [item.get("name", "") for item in current_tags]
+        if backup_model not in current_names and backup_model + ":latest" not in current_names:
+            ollama_log(f"Installing backup Ollama model {backup_model} for report/image fallback...")
+            backup_pull = subprocess.run([ollama_executable, "pull", backup_model], text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=2400, check=False)
+            backup_output = (backup_pull.stdout or "").strip()
+            if backup_output:
+                ollama_log(f"Backup model pull output for {backup_model}:\n{backup_output[-8000:]}")
+            if backup_pull.returncode == 0:
+                ollama_log(f"Backup model {backup_model} installed.")
+            else:
+                ollama_log(f"Backup model {backup_model} could not be installed (exit {backup_pull.returncode}); primary model remains selected.")
 except Exception as exc:
     ollama_ready = False
     model = ""
@@ -383,6 +402,7 @@ env["OLLAMA_BASE_URL"] = "http://127.0.0.1:11434"
 env["OLLAMA_MODEL"] = model or "qwen3.5:4b"
 env["OLLAMA_ENABLED"] = "1" if model else "0"
 env["OLLAMA_NUM_CTX"] = "8192"
+env["OLLAMA_FALLBACK_MODELS"] = "qwen3.5:4b,qwen3.5:2b,qwen3.5:0.8b"
 env["OLLAMA_FLASH_ATTENTION"] = "1"
 env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
 env["YOLO_MODEL_PATH"] = str(YOLO_CHECKPOINT) if YOLO_CHECKPOINT.is_file() else ""
@@ -448,7 +468,7 @@ if not api_ready:
 openapi_response = requests.get("http://127.0.0.1:8000/openapi.json", timeout=10)
 openapi_response.raise_for_status()
 openapi_paths = set(openapi_response.json().get("paths", {}))
-required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status", "/api/weather", "/api/infrastructure-layers", "/api/llm/status", "/api/llm/report", "/api/llm/area-report", "/api/llm/route-report"}
+required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status", "/api/weather", "/api/infrastructure-layers", "/api/llm/status", "/api/llm/report", "/api/llm/area-report", "/api/llm/route-report", "/api/llm/test"}
 missing_api_paths = required_api_paths - openapi_paths
 if missing_api_paths:
     raise RuntimeError("Backend is missing required endpoints: " + ", ".join(sorted(missing_api_paths)))
@@ -459,11 +479,33 @@ utility_sample.raise_for_status()
 if "FeatureCollection" not in utility_sample.text:
     raise RuntimeError("The sample water GeoJSON endpoint did not return a valid FeatureCollection.")
 print("Sample utility-map download check passed.")
+ollama_backend_verified = False
+ollama_backend_model = ""
 try:
     llm_check = requests.get("http://127.0.0.1:8000/api/llm/status", timeout=5).json()
-    print("Ollama backend status:", "READY" if llm_check.get("configured") else "NOT READY",
+    print("Ollama backend status:", "MODEL INSTALLED" if llm_check.get("configured") else "NOT READY",
           "| model:", llm_check.get("model") or "not configured")
-    if not llm_check.get("configured"):
+    if llm_check.get("configured"):
+        try:
+            admin_login_check = requests.post("http://127.0.0.1:8000/api/auth/login",
+                json={"email": "admin@smartroad.local", "password": admin_password}, timeout=15)
+            admin_login_check.raise_for_status()
+            admin_token = admin_login_check.json().get("access_token", "")
+            if not admin_token:
+                raise RuntimeError("Admin login did not return an access token")
+            backend_ai_test = requests.post("http://127.0.0.1:8000/api/llm/test",
+                headers={"Authorization": f"Bearer {admin_token}"}, timeout=120)
+            backend_ai_test.raise_for_status()
+            test_json = backend_ai_test.json()
+            print("Backend-to-Ollama generation test passed:", test_json.get("reply", "")[:80])
+            ollama_backend_verified = True
+            ollama_backend_model = test_json.get("model", "unknown")
+            print("Ollama model used by the application:", ollama_backend_model,
+                  "| fallback:", bool(test_json.get("used_fallback")))
+        except Exception as ai_exc:
+            print("WARNING: Backend-to-Ollama generation test failed:", ai_exc)
+            print("Check /content/sri-backend.log and /content/ollama-server.log")
+    else:
         print("Ollama diagnostic log: /content/ollama-install.log; server log: /content/ollama-server.log")
 except Exception as exc:
     print("WARNING: Could not read Ollama status from backend:", exc)
@@ -536,8 +578,9 @@ ui_url = app_url
 print("\nPROJECT STARTED")
 print("GPU:", gpu_info)
 print("Ollama model:", model or "not available")
+print("Backend-to-Ollama generation:", f"VERIFIED ({ollama_backend_model})" if ollama_backend_verified else "NOT VERIFIED — use AI Copilot > Test model and inspect the diagnostic logs")
 print("YOLO road-damage detector:", Path(env["YOLO_MODEL_PATH"]).name if env.get("YOLO_MODEL_PATH") else "not available")
-print("Ollama reports and image review:", model if model else "not available (check Ollama diagnostics)")
+print("Ollama reports and image review:", (ollama_backend_model or model) if ollama_backend_verified else "not confirmed (dashboard remains available)")
 print("Database:", "online PostgreSQL configured" if db_url else "SQLite stored in /content/sri-data for this live runtime")
 print("Admin email: admin@smartroad.local")
 print("Admin password: the password you entered above (hidden)")
