@@ -716,3 +716,94 @@ def test_weather_fetch_calculates_recent_and_forecast_averages_and_descriptions(
     assert weather["forecast_summary"]["minimum_temperature_c"] == 25.0
     assert weather["forecast_summary"]["maximum_temperature_c"] == 36.0
     assert weather["forecast"]["weather_description"] == ["Overcast", "Slight rain"]
+
+
+def test_colab_single_origin_frontend_serves_index_assets_and_spa_routes(tmp_path, monkeypatch):
+    import app.main as main_module
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (tmp_path / "index.html").write_text(
+        '<!doctype html><html><head><title>RoadIntel</title></head><body><div id="root"></div>'
+        '<script type="module" src="/assets/app.js"></script></body></html>', encoding="utf-8")
+    (assets / "app.js").write_text('console.log("RoadIntel");', encoding="utf-8")
+    monkeypatch.setattr(main_module, "FRONTEND_DIST", tmp_path)
+
+    with TestClient(app) as client:
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "RoadIntel" in home.text
+        js = client.get("/assets/app.js")
+        assert js.status_code == 200 and "RoadIntel" in js.text
+        # Client-side screens can be refreshed directly because unknown UI paths return index.html.
+        spa = client.get("/map")
+        assert spa.status_code == 200 and "RoadIntel" in spa.text
+        assert client.get("/missing.js").status_code == 404
+        assert client.get("/api/route-that-does-not-exist").status_code == 404
+
+
+def test_ollama_status_does_not_claim_ready_when_launcher_disables_it(monkeypatch):
+    monkeypatch.setenv("OLLAMA_ENABLED", "0")
+    with TestClient(app) as client:
+        response = client.get("/api/llm/status")
+        assert response.status_code == 200
+        assert response.json()["available"] is False
+        assert response.json()["configured"] is False
+
+
+def test_colab_single_origin_frontend_serves_index_assets_and_spa_routes(tmp_path, monkeypatch):
+    import app.main as main_module
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (tmp_path / "index.html").write_text(
+        '<!doctype html><html><head><title>RoadIntel</title></head><body><div id="root"></div>'
+        '<script type="module" src="/assets/app.js"></script></body></html>', encoding="utf-8")
+    (assets / "app.js").write_text('console.log("RoadIntel");', encoding="utf-8")
+    monkeypatch.setattr(main_module, "FRONTEND_DIST", tmp_path)
+
+    with TestClient(app) as client:
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "RoadIntel" in home.text
+        js = client.get("/assets/app.js")
+        assert js.status_code == 200 and "RoadIntel" in js.text
+        # Client-side screens can be refreshed directly because unknown UI paths return index.html.
+        spa = client.get("/map")
+        assert spa.status_code == 200 and "RoadIntel" in spa.text
+        assert client.get("/missing.js").status_code == 404
+        assert client.get("/api/route-that-does-not-exist").status_code == 404
+
+
+def test_ollama_status_does_not_claim_ready_when_launcher_disables_it(monkeypatch):
+    monkeypatch.setenv("OLLAMA_ENABLED", "0")
+    with TestClient(app) as client:
+        response = client.get("/api/llm/status")
+        assert response.status_code == 200
+        assert response.json()["available"] is False
+        assert response.json()["configured"] is False
+
+
+def test_ollama_vision_request_disables_qwen_thinking(monkeypatch):
+    import app.main as main_module
+    monkeypatch.setenv("OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3.5:4b")
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"message": {"content": "Possible pothole; field verification required."}}
+
+    def fake_post(url, json=None, timeout=None):
+        captured.update({"url": url, "json": json, "timeout": timeout})
+        return FakeResponse()
+
+    monkeypatch.setattr(main_module.requests, "post", fake_post)
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        response = client.post("/api/llm/image-review", headers=headers,
+            files={"file": ("sample.png", b"\x89PNG\r\n\x1a\n" + b"0" * 32, "image/png")})
+        assert response.status_code == 200, response.text
+        assert captured["json"]["think"] is False
+        assert response.json()["review"].startswith("Possible pothole")

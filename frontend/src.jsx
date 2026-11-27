@@ -12,7 +12,8 @@ import * as Leaflet from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import './style.css';
 
-const API = (import.meta.env.VITE_API_BASE || 'http://localhost:8000').replace(/\/$/, '') + '/api';
+const API_BASE = import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');
+const API = API_BASE.replace(/\/$/, '') + '/api';
 const getToken = () => localStorage.getItem('sri_token') || '';
 const assetUrl = path => path?.startsWith('/demo-evidence/') ? API.replace(/\/api$/, '') + path : path;
 const escapeHtml = value => String(value ?? '').replace(/[&<>\"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[ch]));

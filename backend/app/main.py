@@ -1111,10 +1111,18 @@ def root_cause(db: Session = Depends(get_db), user: User = Depends(require_roles
 
 
 # ---------- Ollama: grounded summaries only ----------
+def ollama_is_enabled() -> bool:
+    """The Colab launcher sets this only after a real model reply is verified."""
+    return os.getenv("OLLAMA_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
 @app.get("/api/llm/status")
 def llm_status():
     base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
+    if not ollama_is_enabled():
+        return {"available": False, "model": model, "models": [], "configured": False,
+                "message": "Ollama did not pass the launcher response test. Check /content/ollama-server.log and /content/ollama-install.log."}
     try:
         response = requests.get(base + "/api/tags", timeout=3); response.raise_for_status()
         names = [m.get("name") for m in response.json().get("models", [])]
@@ -1283,13 +1291,17 @@ def llm_report(db: Session = Depends(get_db), user: User = Depends(current_user)
             "AI suggestions and citizen reports require human verification."]}
     base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
+    if not ollama_is_enabled():
+        reason = "Ollama is disabled because the Colab launcher did not verify a model response."
+        return {"available": False, "report_mode": "facts-only fallback", "model": model,
+                "report": build_facts_only_report(facts, reason), "error": reason, "facts_used": facts}
     try:
         tags_response = requests.get(base + "/api/tags", timeout=5)
         tags_response.raise_for_status()
         installed = [m.get("name", "") for m in tags_response.json().get("models", [])]
         if model not in installed and (model + ":latest") not in installed:
             raise RuntimeError(f"Configured model '{model}' is not installed. Installed: {', '.join(installed) or 'none'}")
-        response = requests.post(base + "/api/chat", json={"model": model, "stream": False,
+        response = requests.post(base + "/api/chat", json={"model": model, "stream": False, "think": False,
             "options": {"num_ctx": 8192, "temperature": 0.25, "num_predict": 2600},
             "messages": [
                 {"role": "system", "content": "You are a careful municipal infrastructure analyst writing for an educated non-expert. Produce a detailed, plain-English executive report with clear headings: Executive overview; Road condition now; Defects and citizen reports; Weather recently and next 7 days; Field devices and vibration findings; Maintenance and likely near-term outlook; Location context and utility layers; Recommended actions; Data quality and limitations. Explain what every metric means. Use only supplied facts. Never invent averages, exact forecasts, causation, defect depth, budgets or predictions. Clearly label simulated data and synthetic illustrative SVG evidence; distinguish those illustrations from real uploaded street photographs. Say when data is missing. Do not call a low-confidence AI prediction a confirmed pothole. Weather history is reanalysis and forecast is model output."},
@@ -1319,6 +1331,8 @@ def llm_image_review(file: UploadFile = File(...), user: User = Depends(current_
         raise HTTPException(415, "The uploaded file contents do not match a supported image format")
     model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
     base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    if not ollama_is_enabled():
+        raise HTTPException(503, "Ollama is not ready. Check the Colab Ollama installation and model test logs.")
     prompt = ("Review this road-surface photograph for possible visible road defects. Return: "
               "(1) visible observations, (2) possible defect category from pothole, longitudinal crack, "
               "transverse crack, alligator cracking, rough surface, raised manhole, or unclear, "
@@ -1326,11 +1340,13 @@ def llm_image_review(file: UploadFile = File(...), user: User = Depends(current_
               "Do not invent GPS, depth, dimensions, cause, or engineering severity. If uncertain, say so. "
               "This is a triage suggestion, not a confirmed defect.")
     try:
-        response = requests.post(base + "/api/chat", json={"model": model, "stream": False,
+        response = requests.post(base + "/api/chat", json={"model": model, "stream": False, "think": False,
             "options": {"num_ctx": 4096, "temperature": 0.2},
             "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(raw).decode("ascii")]}]}, timeout=180)
         response.raise_for_status()
-        answer = response.json().get("message", {}).get("content", "")
+        answer = response.json().get("message", {}).get("content", "").strip()
+        if not answer:
+            raise RuntimeError("Ollama returned an empty vision response even with thinking disabled")
         return {"available": True, "model": model, "review": answer,
                 "warning": "Vision-language output can miss defects or misread visual patterns. A field inspector must verify it."}
     except Exception as exc:
@@ -1479,3 +1495,41 @@ def update_user_role(user_id: int, payload: RoleUpdate, db: Session = Depends(ge
     write_audit(db, user, "user.role_changed", "user", target.id, {"role": payload.role})
     db.commit()
     return {"id": target.id, "role": target.role}
+
+
+# ---------- Colab single-origin frontend serving ----------
+# In Colab, Vite builds with VITE_API_BASE="" and this FastAPI process serves
+# both the SPA and /api. One Cloudflare tunnel avoids split-origin/tunnel races.
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def _frontend_file(relative_path: str):
+    dist = FRONTEND_DIST.resolve()
+    candidate = (dist / relative_path).resolve()
+    try:
+        candidate.relative_to(dist)
+    except ValueError:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+@app.get("/", include_in_schema=False)
+def serve_frontend():
+    index = FRONTEND_DIST / "index.html"
+    if not index.is_file():
+        raise HTTPException(503, "Frontend build is missing. Run npm install and npm run build in the frontend folder.")
+    return FileResponse(index)
+
+
+@app.get("/{asset_path:path}", include_in_schema=False)
+def serve_frontend_assets(asset_path: str):
+    index = FRONTEND_DIST / "index.html"
+    if not index.is_file():
+        raise HTTPException(404, "Frontend is not built")
+    # Existing JS/CSS/images are served directly. Unknown client-side routes fall back to index.html.
+    asset = _frontend_file(asset_path)
+    if asset is not None:
+        return FileResponse(asset)
+    if asset_path.startswith(("api/", "demo-evidence/")) or Path(asset_path).suffix:
+        raise HTTPException(404, "Asset not found")
+    return FileResponse(index)

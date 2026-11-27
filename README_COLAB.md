@@ -68,3 +68,24 @@ The repository includes two ready-to-upload demonstration GeoJSON files:
 - `examples/utility-layers/demo-gas-pipeline.geojson`
 
 Open Workspace → Utility map layers, enter a layer name, choose Water pipeline or Gas pipeline, upload the matching file, and add it to the map. These route geometries are **synthetic examples**, not real Karachi utility records.
+
+
+## Colab frontend and Ollama reliability notes
+
+The Colab deployment builds the React UI with a relative API base and serves the frontend, API, and bundled demo evidence from one FastAPI origin and one Cloudflare Quick Tunnel. This avoids relying on two separately generated tunnel URLs. The launcher checks both the local frontend route and the public trycloudflare URL before printing the dashboard link.
+
+Qwen3.5 is a thinking-capable Ollama model. Native `/api/chat` requests set the top-level `think: false` field so its final answer is returned in `message.content` rather than only in the separate `message.thinking` field. The launcher enables AI only after testing an actual model reply.
+
+
+## Single-origin deployment and model response verification
+
+The current Colab launcher builds the UI with a relative API base and serves the SPA, API and demo evidence from the same FastAPI process. It uses one Cloudflare Quick Tunnel, then checks the public URL response before displaying a successful dashboard link. This replaces the earlier two-tunnel setup, where a local frontend smoke test could pass even though the public UI tunnel had not been verified.
+
+Qwen3.5 is a thinking-capable model. The launcher and backend use the top-level `think: false` field on Ollama native `/api/chat` requests so the final response is placed in `message.content`. A model is enabled in the application only after the launcher receives a non-empty test answer.
+
+
+## Single-origin deployment and model response verification
+
+The current Colab launcher builds the UI with a relative API base and serves the SPA, API and demo evidence from the same FastAPI process. It uses one Cloudflare Quick Tunnel, then checks the public URL response before displaying a successful dashboard link. This replaces the earlier two-tunnel setup, where a local frontend smoke test could pass even though the public UI tunnel had not been verified.
+
+Qwen3.5 is a thinking-capable model. The launcher and backend use the top-level `think: false` field on Ollama native `/api/chat` requests so the final response is placed in `message.content`. A model is enabled in the application only after the launcher receives a non-empty test answer.

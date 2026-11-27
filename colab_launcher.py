@@ -27,7 +27,7 @@ if len(admin_password) < 12:
 
 # Stop old app/tunnel processes when this cell is run again in the same notebook.
 # Keep Ollama running so the large model does not need to be downloaded a second time.
-for process_name in ("backend", "frontend", "api_tunnel", "ui_tunnel"):
+for process_name in ("backend", "frontend", "api_tunnel", "ui_tunnel", "app_tunnel"):
     previous_process = globals().get(process_name)
     try:
         if previous_process is not None and previous_process.poll() is None:
@@ -316,8 +316,8 @@ try:
                 continue
             # A real prompt proves model loading works, not merely that the server responds.
             test = requests.post("http://127.0.0.1:11434/api/chat", json={
-                "model": candidate, "stream": False,
-                "options": {"num_ctx": 1024, "num_predict": 24, "temperature": 0},
+                "model": candidate, "stream": False, "think": False,
+                "options": {"num_ctx": 1024, "num_predict": 48, "temperature": 0},
                 "messages": [{"role": "user", "content": "Reply with the single word READY."}]}, timeout=240)
             test.raise_for_status()
             reply = test.json().get("message", {}).get("content", "").strip()
@@ -381,6 +381,7 @@ env["ADMIN_PASSWORD"] = admin_password
 env["ROTATE_ADMIN_PASSWORD"] = "1"
 env["OLLAMA_BASE_URL"] = "http://127.0.0.1:11434"
 env["OLLAMA_MODEL"] = model or "qwen3.5:4b"
+env["OLLAMA_ENABLED"] = "1" if model else "0"
 env["OLLAMA_NUM_CTX"] = "8192"
 env["OLLAMA_FLASH_ATTENTION"] = "1"
 env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
@@ -417,6 +418,18 @@ subprocess.run(["npm", "install", "--no-audit", "--no-fund", "--fetch-retries=3"
 if not (FRONTEND_DIR / "node_modules" / ".bin" / "vite").exists():
     raise RuntimeError("Frontend dependencies were not installed correctly: Vite was not found in node_modules/.bin.")
 
+# Build the React app for a single-origin deployment. The UI calls relative /api
+# and /demo-evidence paths, which the same FastAPI process serves through one tunnel.
+frontend_build_env = os.environ.copy()
+frontend_build_env["VITE_API_BASE"] = ""
+subprocess.run(["npm", "run", "build"], cwd=FRONTEND_DIR, env=frontend_build_env, check=True)
+frontend_dist = FRONTEND_DIR / "dist"
+if not (frontend_dist / "index.html").is_file():
+    raise RuntimeError("Vite completed without creating frontend/dist/index.html.")
+if not list((frontend_dist / "assets").glob("*.js")):
+    raise RuntimeError("Vite build did not create a JavaScript bundle in frontend/dist/assets.")
+print("Frontend production build completed. It will be served by the backend on the same origin.")
+
 # Start the FastAPI service.
 backend_log = open("/content/sri-backend.log", "w")
 backend = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"],
@@ -449,7 +462,8 @@ try:
 except Exception as exc:
     print("WARNING: Could not read Ollama status from backend:", exc)
 
-# Install Cloudflare Quick Tunnel to expose the Colab localhost services.
+# One Cloudflare Quick Tunnel exposes both the React frontend and FastAPI backend.
+# The backend serves /, /assets/*, /api/* and /demo-evidence/* from one origin.
 cloudflared = shutil.which("cloudflared")
 if not cloudflared:
     subprocess.run(["bash", "-lc", "wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared"], check=True)
@@ -470,61 +484,45 @@ def start_tunnel(port, log_path):
         if process.poll() is not None:
             break
     if not url:
-        raise RuntimeError(f"Could not create Cloudflare tunnel for port {port}. Check {log_path}.")
+        detail = Path(log_path).read_text(errors="ignore")[-6000:] if Path(log_path).exists() else "No tunnel log was created."
+        raise RuntimeError(f"Could not create Cloudflare tunnel for port {port}.\n{detail}")
     return process, url
 
-api_tunnel, api_url = start_tunnel(8000, "/content/sri-api-tunnel.log")
-# Vite reads VITE_API_BASE at process start. Point the remote browser to the API tunnel.
-frontend_env = env.copy()
-frontend_env["VITE_API_BASE"] = api_url
-# Build the optimized production frontend after the API tunnel URL is known.
-# Serving static assets avoids exposing Vite's development server/HMR over a public tunnel.
-try:
-    subprocess.run(["npm", "run", "build"], cwd=FRONTEND_DIR, env=frontend_env, check=True)
-except subprocess.CalledProcessError as exc:
-    print("Frontend production build failed. Check the Vite error above; backend remains available at:", api_url)
-    raise RuntimeError("Frontend build failed. The dashboard was not published because serving an incomplete build would hide the error.") from exc
-if not (FRONTEND_DIR / "dist" / "index.html").is_file():
-    raise RuntimeError("Vite exited without creating frontend/dist/index.html. The frontend build is incomplete.")
-frontend_log = open("/content/sri-frontend.log", "w")
-frontend = subprocess.Popen([sys.executable, "-m", "http.server", "5173", "--bind", "0.0.0.0",
-                             "--directory", str(WORKDIR / "frontend" / "dist")],
-                           cwd=WORKDIR, env=frontend_env, stdout=frontend_log, stderr=subprocess.STDOUT)
-ui_ready = False
-for _ in range(45):
+app_tunnel, app_url = start_tunnel(8000, "/content/sri-app-tunnel.log")
+# A generated trycloudflare URL alone does not prove that the browser can reach it.
+# Verify the public route before printing a successful launch message.
+public_ui_ready = False
+public_ui_detail = "No response received yet."
+for attempt in range(18):
     try:
-        requests.get("http://127.0.0.1:5173", timeout=3).raise_for_status()
-        ui_ready = True
-        break
-    except Exception:
-        time.sleep(2)
-if not ui_ready:
-    print(Path("/content/sri-frontend.log").read_text(errors="ignore")[-5000:])
-    raise RuntimeError("Frontend did not start. See /content/sri-frontend.log")
-# Confirm that the generated JS and CSS assets are reachable, not only index.html.
-served_html = requests.get("http://127.0.0.1:5173", timeout=5).text
-asset_paths = re.findall(r'(?:src|href)="([^"]+\.(?:js|css))"', served_html)
-if not any(asset_path.endswith(".js") for asset_path in asset_paths):
-    raise RuntimeError("Served frontend HTML does not reference a bundled JavaScript file.")
-for asset_path in asset_paths:
-    asset_url = "http://127.0.0.1:5173/" + asset_path.lstrip("/")
-    asset_response = requests.get(asset_url, timeout=10)
-    asset_response.raise_for_status()
-    if not asset_response.content:
-        raise RuntimeError("Frontend asset is empty: " + asset_path)
-print(f"Frontend smoke check passed: index.html and {len(asset_paths)} bundled assets are reachable.")
-ui_tunnel, ui_url = start_tunnel(5173, "/content/sri-ui-tunnel.log")
+        public_response = requests.get(app_url, timeout=12)
+        if public_response.status_code == 200 and "RoadIntel" in public_response.text and "assets/" in public_response.text:
+            public_ui_ready = True
+            break
+        public_ui_detail = f"HTTP {public_response.status_code}; body starts: {public_response.text[:300]!r}"
+    except Exception as exc:
+        public_ui_detail = f"{type(exc).__name__}: {exc}"
+    time.sleep(3)
+if not public_ui_ready:
+    tunnel_detail = Path("/content/sri-app-tunnel.log").read_text(errors="ignore")[-6000:]
+    raise RuntimeError("The local frontend/backend work, but the public Cloudflare URL failed its browser-facing health check.\n"
+                       f"URL: {app_url}\nHTTP check: {public_ui_detail}\nTunnel log:\n{tunnel_detail}")
+print("Public frontend check passed: the Cloudflare URL returned the RoadIntel page and bundled assets.")
+api_url = app_url
+ui_url = app_url
 
 print("\nPROJECT STARTED")
 print("GPU:", gpu_info)
 print("Ollama model:", model or "not available")
-print("YOLO road-damage detector:", Path(env["YOLO_MODEL_PATH"]).name if env.get("YOLO_MODEL_PATH") else "not available (Ollama image review still works)")
+print("YOLO road-damage detector:", Path(env["YOLO_MODEL_PATH"]).name if env.get("YOLO_MODEL_PATH") else "not available")
+print("Ollama reports and image review:", model if model else "not available (check Ollama diagnostics)")
 print("Database:", "online PostgreSQL configured" if db_url else "SQLite stored in /content/sri-data for this live runtime")
 print("Admin email: admin@smartroad.local")
 print("Admin password: the password you entered above (hidden)")
 print("Frontend:", ui_url)
-print("Backend API:", api_url)
+print("Backend API:", api_url + "/api")
 print("API docs:", api_url + "/docs")
+print("Deployment mode: one origin (frontend + API + demo evidence)")
 print("Keep this Colab runtime running while using the app. Quick Tunnel URLs change when the cell runs again.")
 display(HTML(f'''<div style="font-family:Arial;padding:14px;border:1px solid #dbe8e4;border-radius:12px">
 <h3 style="margin:0 0 12px;color:#176f60">Smart Road Intelligence is running</h3>

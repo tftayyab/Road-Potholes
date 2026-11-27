@@ -20,7 +20,7 @@ Colab is a container-like runtime and may not have a normal `systemd` service ma
 1. Downloads and runs the official installer.
 2. If it exits unsuccessfully, downloads the official Linux `.tar.zst` package and extracts it manually (including a `zstd` command fallback if the system `tar` cannot read zstd archives).
 3. Checks `ollama --version`, starts `ollama serve` in the background, and polls `http://127.0.0.1:11434/api/tags`.
-4. Pulls the selected Qwen3.5 model, checks that its tag appears in `/api/tags`, and sends a real test prompt to `/api/chat` before marking AI as ready.
+4. Pulls the selected Qwen3.5 model, checks that its tag appears in `/api/tags`, and sends a real test prompt to `/api/chat` before marking AI as ready. The request uses the top-level `"think": false` field because Qwen3.5 can otherwise put its reasoning in `message.thinking` and leave `message.content` empty.
 5. Tries smaller Qwen3.5 vision models if the selected model cannot be pulled or loaded.
 
 Diagnostics are written to `/content/ollama-install.log` and `/content/ollama-server.log`. If the installer fails again, open those files in Colab and inspect the last error. The app will still launch without Ollama, but the copilot will show the service as unavailable rather than claiming that it is ready.
@@ -61,3 +61,8 @@ For Docker, the supplied Compose file mounts the root `models/` folder read-only
 - YOLO bounding boxes and class confidence are model outputs, not verified defect truth.
 - Evaluate class definitions, precision/recall, false positives at manholes and speed breakers, GPS linkage, day/night images, rain, dust, camera angle, and different Karachi road materials.
 - Do not train on synthetic demonstration records and then describe the result as accurate on real roads.
+
+
+### Why a model can be installed but still appear unavailable
+
+Qwen3.5 supports separate thinking and final-answer fields. If thinking is enabled by default, a short test can spend its output budget on the `thinking` field and return no `message.content`. The launcher now uses the documented top-level `think: false` flag on native `/api/chat` requests, and the report / image-review API calls do the same. A model is marked ready only after a non-empty final answer is received. If that check still fails, the app explicitly disables AI instead of reporting a false READY state.
