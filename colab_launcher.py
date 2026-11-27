@@ -468,7 +468,7 @@ if not api_ready:
 openapi_response = requests.get("http://127.0.0.1:8000/openapi.json", timeout=10)
 openapi_response.raise_for_status()
 openapi_paths = set(openapi_response.json().get("paths", {}))
-required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status", "/api/weather", "/api/infrastructure-layers", "/api/llm/status", "/api/llm/report", "/api/llm/area-report", "/api/llm/route-report", "/api/llm/test"}
+required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status", "/api/weather", "/api/infrastructure-layers", "/api/llm/status", "/api/llm/report", "/api/llm/area-report", "/api/llm/route-report", "/api/llm/test", "/api/llm/jobs/area-report", "/api/llm/jobs/route-report", "/api/llm/jobs/summary"}
 missing_api_paths = required_api_paths - openapi_paths
 if missing_api_paths:
     raise RuntimeError("Backend is missing required endpoints: " + ", ".join(sorted(missing_api_paths)))
@@ -479,6 +479,13 @@ utility_sample.raise_for_status()
 if "FeatureCollection" not in utility_sample.text:
     raise RuntimeError("The sample water GeoJSON endpoint did not return a valid FeatureCollection.")
 print("Sample utility-map download check passed.")
+# Both evidence URL forms are supported to avoid stale /api-prefixed asset paths.
+for evidence_path in ("/demo-evidence/pothole-01.svg", "/api/demo-evidence/pothole-01.svg"):
+    evidence_response = requests.get("http://127.0.0.1:8000" + evidence_path, timeout=10)
+    evidence_response.raise_for_status()
+    if "<svg" not in evidence_response.text[:500].lower():
+        raise RuntimeError(f"Demo evidence path did not return SVG content: {evidence_path}")
+print("Synthetic demo evidence checks passed (both URL forms).")
 ollama_backend_verified = False
 ollama_backend_model = ""
 try:

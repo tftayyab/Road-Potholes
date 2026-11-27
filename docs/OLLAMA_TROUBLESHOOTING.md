@@ -1,35 +1,30 @@
-# Ollama troubleshooting
+# Ollama and AI report troubleshooting
 
-## What the uploaded Colab log showed
+## What the latest uploaded Colab log shows
 
-The uploaded log shows that the official Ollama installer completed, `qwen3.5:9b` was downloaded, and Ollama itself generated the word `READY`. The later `Ollama backend status: READY` message came from checking installed model tags. The old launcher did not make a protected generation request through the FastAPI backend, so it could report an installed model without proving that the application report path could use it.
+In the latest run, Ollama did start successfully: the launcher found an existing server, downloaded `qwen3.5:4b`, received a non-empty `READY` response, and then passed the protected FastAPI `/api/llm/test` request. This means that particular run did not fail at Ollama startup. The remaining problem was that long report requests were being held open through the Cloudflare tunnel and could appear not to respond.
 
 ## What this update changes
 
-- All text-report and image-review calls use the same `_ollama_chat_text` helper.
-- Qwen thinking is disabled using the top-level `think: false` parameter.
-- Empty final `message.content` is treated as a failed generation; reasoning text is not presented as the report.
-- If the selected model is missing or returns no final response, installed backups from `OLLAMA_FALLBACK_MODELS` are tried.
-- The old `/api/llm/report` endpoint no longer bypasses that helper.
-- The protected `POST /api/llm/test` endpoint performs an actual generation request. The Colab launcher calls this endpoint after starting the backend.
-- AI Copilot shows a **Test model** action and reports which model actually generated the response.
+- Area, route and overall summary requests can be started as background report jobs.
+- The browser polls a short authenticated status endpoint instead of keeping one long HTTP request open while Ollama generates the report.
+- The Copilot and route screens show progress and display an explicit error if the job fails.
+- The API keeps the synchronous report endpoints for compatibility, while the UI uses the background job endpoints.
+- All text-report and image-review calls use the same `_ollama_chat_text` helper with Qwen thinking disabled and installed backup-model support.
+- Synthetic pothole SVGs are served from both `/demo-evidence/...` and the older `/api/demo-evidence/...` path, avoiding 404s from stale frontend URLs.
 
 ## How to check it
 
-1. Open AI Copilot in RoadIntel.
-2. Press **Refresh Ollama connection**.
-3. Press **Test model**.
-4. A success response confirms backend-to-Ollama generation. If a backup model was used, the message identifies it.
-5. Generate an area report or open the image lab to test the report and vision paths.
+1. In Colab, confirm the startup output says `Backend-to-Ollama generation: VERIFIED` (or check the specific model named there).
+2. Open AI Copilot and press **Test model**.
+3. Generate an area report. The button should change to a preparation state and show progress while the background job runs.
+4. The report should show either an Ollama AI report or a clearly labelled facts-only fallback. It must not silently remain blank.
+5. Check a synthetic pothole image on the defect register; it should load through either supported evidence URL.
 
 ## Colab logs
 
 - `/content/ollama-install.log`: installation and model pull output.
 - `/content/ollama-server.log`: Ollama server process output.
-- `/content/sri-backend.log`: FastAPI requests and backend errors.
+- `/content/sri-backend.log`: FastAPI and background report-job errors.
 
-Remove all passwords, access tokens, PostgreSQL URLs and private data before sharing diagnostic logs.
-
-## Important limitation
-
-Ollama and the selected model must be available inside the same live Colab runtime as the backend. Colab disconnection stops the session and its local Ollama process. Re-run the notebook after a runtime reset. This project does not expose port 11434 publicly; only the application tunnel should be used.
+Remove passwords, tokens, database URLs and private data before sharing diagnostic logs. Colab disconnects stop the local model and backend; rerun the notebook after a runtime reset.

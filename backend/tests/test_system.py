@@ -1016,3 +1016,71 @@ def test_ollama_status_accepts_a_configured_backup_when_primary_is_missing(monke
         assert payload["selected_model_installed"] is False
         assert payload["fallback_models"] == ["qwen3.5:4b"]
         assert "backup model" in payload["message"].lower()
+
+
+def test_demo_evidence_serves_both_current_and_legacy_api_paths():
+    with TestClient(app) as client:
+        for path in ("/demo-evidence/pothole-01.svg", "/api/demo-evidence/pothole-01.svg"):
+            response = client.get(path)
+            assert response.status_code == 200, (path, response.text)
+            assert "<svg" in response.text[:500].lower()
+
+
+def test_area_report_job_is_pollable_and_returns_report(monkeypatch):
+    import time
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "_report_weather_brief", lambda lat, lon: {
+        "source": "test-weather", "history": {"monthly_summary": []}, "forecast_summary": {"days": 7}
+    })
+    monkeypatch.setattr(main_module, "_local_report_from_facts", lambda facts, title, extra_instructions="": {
+        "available": True, "report_mode": "Ollama AI report", "model": "test-model",
+        "report": "# Test area report\n\nThe selected roads were analysed.", "facts_used": facts
+    })
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        started = client.post("/api/llm/jobs/area-report", headers=headers, json={
+            "road_ids": [], "defect_type": "All", "road_status": "All",
+            "review_status": "All", "area_label": "", "days": 90
+        })
+        assert started.status_code == 200, started.text
+        job_id = started.json()["job_id"]
+        final = None
+        for _ in range(50):
+            polled = client.get(f"/api/llm/jobs/{job_id}", headers=headers)
+            assert polled.status_code == 200, polled.text
+            final = polled.json()
+            if final["status"] in ("completed", "failed"):
+                break
+            time.sleep(.05)
+        assert final and final["status"] == "completed", final
+        assert final["result"]["report"].startswith("# Test area report")
+
+
+def test_overall_summary_job_is_pollable(monkeypatch):
+    import time
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "llm_report", lambda db, user=None: {
+        "available": True, "report_mode": "Ollama AI report", "model": "test-model",
+        "report": "# Overall test report\n\nSummary generated."
+    })
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        started = client.post("/api/llm/jobs/summary", headers=headers)
+        assert started.status_code == 200, started.text
+        job_id = started.json()["job_id"]
+        final = None
+        for _ in range(50):
+            polled = client.get(f"/api/llm/jobs/{job_id}", headers=headers)
+            assert polled.status_code == 200, polled.text
+            final = polled.json()
+            if final["status"] in ("completed", "failed"):
+                break
+            time.sleep(.05)
+        assert final and final["status"] == "completed", final
+        assert final["result"]["report"].startswith("# Overall test report")

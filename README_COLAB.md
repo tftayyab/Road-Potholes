@@ -96,3 +96,8 @@ Qwen3.5 is a thinking-capable model. The launcher and backend use the top-level 
 The launcher starts `ollama serve`, pulls the GPU-selected Qwen3.5 vision-language model, and installs a smaller backup model when available. After the FastAPI backend starts, it logs in as the temporary admin and calls the protected `/api/llm/test` endpoint. This verifies the same backend-to-Ollama path used by reports and image review. A simple `/api/tags` response only proves that Ollama is reachable and a model tag is installed; it does not prove that generation succeeds. The Copilot screen also has a **Test model** button.
 
 Diagnostic logs: `/content/ollama-install.log`, `/content/ollama-server.log`, and `/content/sri-backend.log`. Do not share the database URL, GitHub token or admin password when sharing logs.
+
+
+## Report jobs and synthetic evidence compatibility
+
+Area, route and overall executive reports are started as background jobs. The browser polls the authenticated job status endpoint, so long local-model responses do not have to hold one Cloudflare HTTP request open. The report panel displays progress and shows the server error if a job fails. Synthetic SVG evidence is served at both `/demo-evidence/...` and the legacy `/api/demo-evidence/...` path.

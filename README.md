@@ -235,3 +235,10 @@ Sample GeoJSON utility layers are included in `examples/utility-layers/`. They a
 The Citizen Reporting Portal includes a map picker inside the photo-evidence section. A reporter can click or tap the map to set the precise report/photo coordinates; those latitude and longitude values are submitted with the photo URL and report record. Coordinates can still be edited manually. Citizen submissions remain unverified until an authorised reviewer checks them.
 
 The AI Copilot uses a shared Ollama chat helper for city-wide, selected-area, route and image review requests. The helper disables Qwen thinking using the top-level `think: false` request field, rejects reasoning-only/empty final answers, and can retry with an installed smaller Qwen model. The Copilot's **Test model** button and the Colab launcher's backend-to-Ollama test perform actual generation, not just a model-tag lookup. See [Ollama troubleshooting](docs/OLLAMA_TROUBLESHOOTING.md).
+
+
+## Long-running AI reports and demo evidence URLs
+
+The area executive report, inspection-route briefing and overall summary UI use authenticated background report jobs. The browser starts a job and polls `/api/llm/jobs/{job_id}` for progress and the final result. This avoids keeping one Cloudflare request open during long Ollama generation or weather retrieval. The synchronous `/api/llm/area-report`, `/api/llm/route-report` and `/api/llm/report` endpoints remain available for compatibility.
+
+Bundled synthetic pothole SVGs are served from both `/demo-evidence/<file>` and `/api/demo-evidence/<file>` to support older frontend asset paths.

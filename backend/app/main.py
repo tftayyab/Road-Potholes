@@ -6,6 +6,8 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 from pathlib import Path
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 import requests
 import networkx as nx
 try:
@@ -63,6 +65,9 @@ app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "*").
 DEMO_EVIDENCE_DIR = Path(__file__).resolve().parent / "static" / "road-evidence"
 DEMO_EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/demo-evidence", StaticFiles(directory=str(DEMO_EVIDENCE_DIR)), name="demo-evidence")
+# Backward-compatible alias for frontend builds that retained the older /api prefix.
+# Both URLs serve the exact same bundled, clearly-labelled synthetic SVG evidence.
+app.mount("/api/demo-evidence", StaticFiles(directory=str(DEMO_EVIDENCE_DIR)), name="api-demo-evidence")
 DEMO_UTILITY_DIR = Path(__file__).resolve().parents[2] / "examples" / "utility-layers"
 DEMO_UTILITY_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/demo-utility-layers", StaticFiles(directory=str(DEMO_UTILITY_DIR)), name="demo-utility-layers")
@@ -1692,6 +1697,98 @@ def llm_route_report(payload: RouteReportIn, db: Session = Depends(get_db), user
         "inspection priorities, the previous year's monthly weather and rainfall patterns, and the next 7-day forecast. "
         "Discuss the selected route locations, not the whole city. Note when a route node has no direct survey data.")
     return result
+
+
+# ---------- Background report jobs ----------
+# A report can take longer than a reverse-proxy request window when Ollama is
+# generating a long answer or Open-Meteo is retrieving the annual archive. Keep
+# generation on the backend and let the browser poll a short status endpoint.
+_REPORT_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="roadintel-report")
+_REPORT_JOB_LOCK = Lock()
+_REPORT_JOBS: dict[str, dict] = {}
+_REPORT_JOB_TTL_SECONDS = 2 * 60 * 60
+
+
+def _report_job_update(job_id: str, **values):
+    with _REPORT_JOB_LOCK:
+        job = _REPORT_JOBS.get(job_id)
+        if job is not None:
+            job.update(values)
+            job["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+
+def _execute_report_job(job_id: str, kind: str, payload: dict):
+    _report_job_update(job_id, status="running", progress="Collecting road records, inspection evidence and weather context…")
+    try:
+        with SessionLocal() as job_db:
+            if kind == "area-report":
+                result = llm_area_report(AreaReportIn(**payload), db=job_db, user=None)
+            elif kind == "route-report":
+                result = llm_route_report(RouteReportIn(**payload), db=job_db, user=None)
+            elif kind == "summary":
+                result = llm_report(db=job_db, user=None)
+            else:
+                raise ValueError(f"Unknown report job type: {kind}")
+        report_text = str(result.get("report") or "").strip() if isinstance(result, dict) else ""
+        if not report_text:
+            raise RuntimeError("The report generator returned an empty report. Check the backend and Ollama logs.")
+        _report_job_update(job_id, status="completed", progress="Report ready.", result=result, error=None)
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, str) else json.dumps(exc.detail, ensure_ascii=False)
+        _report_job_update(job_id, status="failed", progress="Report could not be prepared.", error=detail)
+    except Exception as exc:
+        _report_job_update(job_id, status="failed", progress="Report generation failed.",
+                           error=f"{type(exc).__name__}: {exc}")
+
+
+def _start_report_job(kind: str, payload: dict, user: User):
+    now = datetime.now(timezone.utc)
+    job_id = secrets.token_urlsafe(18)
+    with _REPORT_JOB_LOCK:
+        expired = []
+        for key, job in _REPORT_JOBS.items():
+            try:
+                updated = datetime.fromisoformat(job.get("updated_at", job.get("created_at", now.isoformat())))
+                if (now - updated).total_seconds() > _REPORT_JOB_TTL_SECONDS:
+                    expired.append(key)
+            except Exception:
+                expired.append(key)
+        for key in expired:
+            _REPORT_JOBS.pop(key, None)
+        _REPORT_JOBS[job_id] = {
+            "job_id": job_id, "kind": kind, "owner_id": user.id,
+            "status": "queued", "progress": "Waiting for the report worker…",
+            "created_at": now.isoformat(), "updated_at": now.isoformat(),
+            "result": None, "error": None,
+        }
+    _REPORT_EXECUTOR.submit(_execute_report_job, job_id, kind, dict(payload))
+    return {"job_id": job_id, "kind": kind, "status": "queued",
+            "progress": "Your report has been queued. You can keep this page open while it is prepared."}
+
+
+@app.post("/api/llm/jobs/area-report")
+def start_area_report_job(payload: AreaReportIn, user: User = Depends(current_user)):
+    return _start_report_job("area-report", payload.model_dump(), user)
+
+
+@app.post("/api/llm/jobs/route-report")
+def start_route_report_job(payload: RouteReportIn, user: User = Depends(current_user)):
+    return _start_report_job("route-report", payload.model_dump(), user)
+
+
+@app.post("/api/llm/jobs/summary")
+def start_summary_report_job(user: User = Depends(current_user)):
+    return _start_report_job("summary", {}, user)
+
+
+@app.get("/api/llm/jobs/{job_id}")
+def get_report_job(job_id: str, user: User = Depends(current_user)):
+    with _REPORT_JOB_LOCK:
+        job = _REPORT_JOBS.get(job_id)
+        if job is None or job.get("owner_id") != user.id:
+            raise HTTPException(404, "Report job not found or no longer available")
+        # Return a shallow copy so callers cannot mutate shared job state.
+        return {key: value for key, value in job.items() if key != "owner_id"}
 
 
 @app.post("/api/llm/image-review")

@@ -299,3 +299,9 @@
 .copilot-output .report-facts-details summary{font-size:12px}
 @media(max-width:1100px){.copilot-workspace{grid-template-columns:minmax(300px,370px) minmax(0,1fr)}.copilot-hero{grid-template-columns:1fr minmax(250px,.75fr)}}
 @media(max-width:760px){.copilot-hero{grid-template-columns:1fr;padding:23px;gap:18px}.copilot-hero h1{font-size:38px}.copilot-hero-copy>p{font-size:13px}.copilot-workspace{grid-template-columns:1fr}.copilot-builder,.copilot-output{padding:16px}.copilot-output{min-height:420px}.copilot-empty{min-height:300px;padding:24px 12px}.ai-report-section{grid-template-columns:32px minmax(0,1fr);padding:15px}.ai-report-section p,.ai-report-section li{font-size:12px}.citizen-photo-location-card{padding:11px}.citizen-photo-location-card .citizen-location-picker .leaflet-map{height:255px;min-height:230px}}
+
+
+/* Background AI report job status */
+.report-job-progress{display:flex;align-items:center;gap:9px;margin-top:10px;padding:10px 12px;border:1px solid #b9d6ce;border-radius:10px;background:#eff8f5;color:#235b50;font-size:13px;line-height:1.45}
+.report-job-progress:before{content:"";width:8px;height:8px;flex:0 0 8px;border-radius:50%;background:#149777;box-shadow:0 0 0 4px #14977720;animation:reportPulse 1.4s ease-in-out infinite}
+@keyframes reportPulse{50%{opacity:.45;box-shadow:0 0 0 7px #14977710}}
