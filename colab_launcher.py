@@ -448,11 +448,17 @@ if not api_ready:
 openapi_response = requests.get("http://127.0.0.1:8000/openapi.json", timeout=10)
 openapi_response.raise_for_status()
 openapi_paths = set(openapi_response.json().get("paths", {}))
-required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status", "/api/weather", "/api/infrastructure-layers", "/api/llm/status", "/api/llm/report"}
+required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status", "/api/weather", "/api/infrastructure-layers", "/api/llm/status", "/api/llm/report", "/api/llm/area-report", "/api/llm/route-report"}
 missing_api_paths = required_api_paths - openapi_paths
 if missing_api_paths:
     raise RuntimeError("Backend is missing required endpoints: " + ", ".join(sorted(missing_api_paths)))
 print("Backend API contract check passed.")
+# Verify the bundled utility sample is served by the same FastAPI origin.
+utility_sample = requests.get("http://127.0.0.1:8000/demo-utility-layers/demo-water-lines.geojson", timeout=10)
+utility_sample.raise_for_status()
+if "FeatureCollection" not in utility_sample.text:
+    raise RuntimeError("The sample water GeoJSON endpoint did not return a valid FeatureCollection.")
+print("Sample utility-map download check passed.")
 try:
     llm_check = requests.get("http://127.0.0.1:8000/api/llm/status", timeout=5).json()
     print("Ollama backend status:", "READY" if llm_check.get("configured") else "NOT READY",
@@ -496,10 +502,26 @@ public_ui_detail = "No response received yet."
 for attempt in range(18):
     try:
         public_response = requests.get(app_url, timeout=12)
-        if public_response.status_code == 200 and "RoadIntel" in public_response.text and "assets/" in public_response.text:
-            public_ui_ready = True
-            break
-        public_ui_detail = f"HTTP {public_response.status_code}; body starts: {public_response.text[:300]!r}"
+        html_ok = public_response.status_code == 200 and "RoadIntel" in public_response.text and "assets/" in public_response.text
+        if html_ok:
+            js_match = re.search(r'''(?:src)=['\"]([^'\"]+\.js(?:\?[^'\"]*)?)['\"]''', public_response.text)
+            css_match = re.search(r'''(?:href)=['\"]([^'\"]+\.css(?:\?[^'\"]*)?)['\"]''', public_response.text)
+            if not js_match:
+                public_ui_detail = "Dashboard HTML loaded, but no JavaScript bundle reference was found."
+            else:
+                asset_paths = [js_match.group(1)] + ([css_match.group(1)] if css_match else [])
+                asset_failures = []
+                for asset_path in asset_paths:
+                    asset_url = asset_path if asset_path.startswith("http") else app_url.rstrip("/") + "/" + asset_path.lstrip("/")
+                    asset_response = requests.get(asset_url, timeout=15)
+                    if asset_response.status_code != 200 or len(asset_response.content) < 1000 or "text/html" in asset_response.headers.get("content-type", ""):
+                        asset_failures.append(f"{asset_path}: HTTP {asset_response.status_code}, {len(asset_response.content)} bytes, {asset_response.headers.get('content-type', 'unknown')}")
+                if not asset_failures:
+                    public_ui_ready = True
+                    break
+                public_ui_detail = "Dashboard HTML loaded, but bundled asset check failed: " + "; ".join(asset_failures)
+        else:
+            public_ui_detail = f"HTTP {public_response.status_code}; body starts: {public_response.text[:300]!r}"
     except Exception as exc:
         public_ui_detail = f"{type(exc).__name__}: {exc}"
     time.sleep(3)

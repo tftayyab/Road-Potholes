@@ -807,3 +807,106 @@ def test_ollama_vision_request_disables_qwen_thinking(monkeypatch):
         assert response.status_code == 200, response.text
         assert captured["json"]["think"] is False
         assert response.json()["review"].startswith("Possible pothole")
+
+
+def test_sample_utility_geojson_maps_are_downloadable_and_seeded_with_good_roads():
+    import json
+    with TestClient(app) as client:
+        for filename in (
+            "demo-water-lines.geojson", "demo-gas-pipeline.geojson", "demo-sewer-network.geojson",
+            "demo-storm-drainage.geojson", "demo-electricity-network.geojson", "demo-telecom-duct.geojson"
+        ):
+            response = client.get(f"/demo-utility-layers/{filename}")
+            assert response.status_code == 200, (filename, response.text[:200])
+            payload = response.json()
+            assert payload["type"] == "FeatureCollection"
+            assert payload["features"]
+            assert "SYNTHETIC" in payload["features"][0]["properties"]["source"]
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        data = client.get("/api/map-data", headers=headers).json()
+        assert len(data["infrastructure_layers"]) >= 6
+        assert any(road["status"] == "Good" for road in data["roads"])
+        assert any(road["status"] == "Fair" for road in data["roads"])
+        assert any(road["status"] == "Poor" for road in data["roads"])
+        assert any(road["status"] == "Critical" for road in data["roads"])
+
+
+def test_facts_only_route_report_keeps_exact_route_and_distance():
+    from app.main import build_facts_only_report
+    report = build_facts_only_report({
+        "report_scope": {
+            "route_junctions": ["Saddar", "PECHS", "Gulshan"],
+            "algorithm": "astar", "total_distance_km": 7.4,
+            "total_maintenance_cost_proxy": 10.2,
+        },
+        "road_condition": {"total_segments": 0, "assessed_segments": 0, "unassessed_segments": 0},
+        "defects": {}, "field_operations": {}, "maintenance": {},
+    }, "Ollama unavailable")
+    assert "Saddar → PECHS → Gulshan" in report
+    assert "7.4 km" in report
+    assert "Ollama unavailable" in report
+
+
+def test_area_report_respects_selected_roads_and_all_report_filters(monkeypatch):
+    import app.main as main
+    captured = {}
+    monkeypatch.setattr(main, "_report_weather_brief", lambda lat, lon: {
+        "source": "Open-Meteo", "coordinates": {"latitude": lat, "longitude": lon},
+        "history": {"monthly_summary": []}, "next_7_days": {"daily": {}}
+    })
+    def capture_report(facts, title, extra_instructions=""):
+        captured.update({"facts": facts, "title": title, "instructions": extra_instructions})
+        return {"available": False, "report_mode": "facts-only fallback",
+                "report": "AUTOMATED FACTS REPORT", "facts_used": facts}
+    monkeypatch.setattr(main, "_local_report_from_facts", capture_report)
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        roads = client.get("/api/roads", headers=headers).json()
+        good_road = next(road for road in roads if road["status"] == "Good")
+        response = client.post("/api/llm/area-report", headers=headers, json={
+            "road_ids": [good_road["id"]], "area_label": good_road["name"],
+            "road_status": "Good", "review_status": "Needs review",
+            "defect_type": "Pothole", "days": 180
+        })
+        assert response.status_code == 200, response.text
+        scope = response.json()["facts_used"]["report_scope"]
+        assert scope["selected_road_ids"] == [good_road["id"]]
+        assert scope["selected_road_names"] == [good_road["name"]]
+        assert scope["road_condition_filter"] == "Good"
+        assert scope["defect_review_filter"] == "Needs review"
+        assert scope["defect_type_filter"] == "Pothole"
+        assert scope["record_period_days"] == 180
+        assert response.json()["report_mode"] == "facts-only fallback"
+
+
+def test_route_report_uses_selected_route_and_corridor_weather(monkeypatch):
+    import app.main as main
+    captured = {}
+    monkeypatch.setattr(main, "_report_weather_brief", lambda lat, lon: {
+        "source": "Open-Meteo", "coordinates": {"latitude": lat, "longitude": lon},
+        "history": {"monthly_summary": [{"month": "November", "rain_mm": 2}]},
+        "next_7_days": {"daily": {"temperature_2m_mean": [29]}}
+    })
+    def capture_report(facts, title, extra_instructions=""):
+        captured.update({"facts": facts, "title": title, "instructions": extra_instructions})
+        return {"available": False, "report_mode": "facts-only fallback",
+                "report": "AUTOMATED FACTS REPORT", "facts_used": facts}
+    monkeypatch.setattr(main, "_local_report_from_facts", capture_report)
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        response = client.post("/api/llm/route-report", headers=headers, json={
+            "path": ["Saddar", "PECHS", "Gulshan"], "algorithm": "astar",
+            "total_distance_km": 7.4, "total_cost_units": 10.2,
+            "targets_ordered": ["PECHS", "Gulshan"]
+        })
+        assert response.status_code == 200, response.text
+        facts = response.json()["facts_used"]
+        assert facts["report_scope"]["route_junctions"] == ["Saddar", "PECHS", "Gulshan"]
+        assert facts["report_scope"]["total_distance_km"] == 7.4
+        assert facts["weather_context"]["source"] == "Open-Meteo"
+        assert facts["weather_context"]["history"]["monthly_summary"]
+        assert facts["report_scope"]["weather_archive_days"] == 365
+        assert "monthly weather" in captured["instructions"]

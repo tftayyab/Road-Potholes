@@ -4,7 +4,7 @@ This guide explains what the dashboard displays in plain language. The same key 
 
 ## 1. Open the full-screen map
 
-Choose **Live road map** in the left sidebar. The map takes over the browser window so the data is easier to inspect. Use the Home button in the top-right to return to the dashboard.
+Choose **Live road map** in the left sidebar. The map takes over the browser window so the data is easier to inspect. Use the **Back to …** button in the top-right to close the map and return to the section that opened it.
 
 ### Map colours and symbols
 
@@ -95,3 +95,29 @@ If Ollama cannot start or the configured model is missing, the AI Copilot return
 The bundled pothole evidence illustrations and demo road/device/repair/citizen records are labelled synthetic. They are included to make the interface demonstrable before field data is collected. They are not real street photos, verified government records or training samples for a real classifier. Real uploaded citizen photos remain separate and protected by role/owner access checks.
 
 Before using the system for municipal maintenance decisions, collect and label real Karachi data, calibrate the motorcycle sensors, validate the models and road scores with engineers, and review all reports in the field.
+
+## 7. Generate a report for one road area
+
+Open **AI copilot**. Select either the whole available network or **Only selected road segments**. In selected mode, search the road list, tick the road segments to include, and use the **Map** action beside a road to inspect it before choosing. You can also type a locality, junction or road-name fragment in **Area / locality / junction search**; this matches names in the current graph and is not a drawn administrative boundary. Combine this with the road-condition band, defect-review status, defect category and 30 / 90 / 180 / 365-day incident window.
+
+The report's source-facts section records the exact selected road names and filters. Weather context uses the approximate centre of the selected roads and includes a 365-day monthly archive summary plus the seven-day forecast. Historical data is gridded reanalysis and is not a weather-station reading at each road. If the selected filters match no roads, the service returns an error instead of silently generating a city-wide report.
+
+## 8. Open records directly on the map
+
+Use the **Map**, **View on map**, **View point** or **View area** action beside a defect, citizen report, sensor event, maintenance item, survey gap or analytics queue entry. The full map opens, centres on that record and highlights it in the feature inspector. The top-right **Back to …** button closes the map and returns to the section that opened it. Clicking the same item again refreshes the map focus.
+
+The map filters are independent: road condition, defect review status and defect category. Use the layer switches to show or hide roads, defects, citizen reports, vibration events, junctions and utility overlays. The map legend explains each colour and marker. A marker is a report or event, not proof that the physical defect has been verified.
+
+## 9. Create a location-specific ignore rule
+
+Open **Ignore system** and click directly on the map in the left panel. The red pin and radius circle move to that point, and the latitude/longitude fields update. Choose the category, radius, reason and optional expiry before saving. The right panel lists existing rules; **Show this point on map** recentres the picker on a saved rule. Ignore rules suppress only matching categories in the configured radius; they do not delete evidence and should be used only for documented recurring false positives.
+
+## 10. Route briefing
+
+Calculate a single-destination route or a multi-stop motorcycle inspection mission in **Inspection routes**. Then choose **Generate AI route briefing** below the calculated route. The report is scoped to the route junctions, route edges and road segments near the route corridor. It includes route distance and algorithm, road-condition evidence, reported defects, sensor and inspection records, repairs, available utility context, a month-by-month 365-day weather overview and the next seven-day forecast. Where a route junction has no direct road survey, the report should say so instead of inventing a condition score.
+
+The briefing uses Ollama when it is ready. If local AI is offline, the application can return a clearly labelled facts-only route briefing; this fallback is generated from saved facts and is not an AI-written narrative.
+
+## 11. Demonstration-data coverage
+
+The starter data includes 34 synthetic road links with Good, Fair, Poor and Critical condition bands, sample defect records in several review states, citizen reports with synthetic SVG evidence, motorcycle sensor readings, vibration-window events, repair records, devices and six synthetic utility-map layers. The Overview page includes a Good-condition road list so the demonstration shows positive examples as well as maintenance priorities. Synthetic sample records and utility geometry must not be presented as verified Karachi infrastructure data.

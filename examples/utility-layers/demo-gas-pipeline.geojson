@@ -1,7 +1,73 @@
 {
   "type": "FeatureCollection",
-  "name": "DEMO_GAS_PIPELINE_KARACHI",
+  "name": "Synthetic PECHS gas pipeline",
+  "crs": {
+    "type": "name",
+    "properties": {
+      "name": "urn:ogc:def:crs:OGC:1.3:CRS84"
+    }
+  },
+  "properties": {
+    "notice": "Synthetic sample only. Not an official or verified Karachi utility map."
+  },
   "features": [
-    {"type":"Feature","properties":{"name":"DEMO gas trunk line","asset_id":"DEMO-G-001","diameter_mm":200,"pressure_class":"illustrative","source":"synthetic sample"},"geometry":{"type":"LineString","coordinates":[[67.0260,24.8790],[67.0310,24.8820],[67.0360,24.8850],[67.0410,24.8880]]}},
-    {"type":"Feature","properties":{"name":"DEMO gas service branch","asset_id":"DEMO-G-002","diameter_mm":80,"pressure_class":"illustrative","source":"synthetic sample"},"geometry":{"type":"LineString","coordinates":[[67.0360,24.8850],[67.0390,24.8890],[67.0430,24.8920]]}}
-  ]}
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Gas main demo segment 1",
+        "asset_id": "DEMO-GAS-01",
+        "area": "Synthetic PECHS gas pipeline",
+        "source": "SYNTHETIC DEMONSTRATION ONLY",
+        "verified": false
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            67.06,
+            24.872
+          ],
+          [
+            67.068,
+            24.875
+          ],
+          [
+            67.075,
+            24.879
+          ],
+          [
+            67.083,
+            24.878
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Gas main demo segment 2",
+        "asset_id": "DEMO-GAS-02",
+        "area": "Synthetic PECHS gas pipeline",
+        "source": "SYNTHETIC DEMONSTRATION ONLY",
+        "verified": false
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            67.068,
+            24.875
+          ],
+          [
+            67.069,
+            24.865
+          ],
+          [
+            67.076,
+            24.861
+          ]
+        ]
+      }
+    }
+  ]
+}

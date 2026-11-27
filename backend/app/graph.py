@@ -18,16 +18,25 @@ DEMO_NODES = {
     "Gulistan-e-Jauhar": (24.9150, 67.1100), "Bahadurabad": (24.8830, 67.0670),
 }
 DEMO_EDGES = [
-    ("Saddar", "Clifton", 4.2, 2), ("Saddar", "PECHS", 2.4, 3), ("Saddar", "Lyari", 3.5, 4),
-    ("Saddar", "Nazimabad", 5.2, 2), ("PECHS", "Shahrah-e-Faisal", 2.8, 5),
-    ("PECHS", "Gulshan", 5.0, 3), ("Clifton", "Korangi", 6.0, 4),
-    ("Shahrah-e-Faisal", "Airport", 7.0, 3), ("Shahrah-e-Faisal", "Malir", 8.2, 5),
-    ("Gulshan", "Airport", 7.2, 2), ("Gulshan", "North Nazimabad", 5.5, 3),
-    ("Nazimabad", "North Nazimabad", 2.1, 4), ("Nazimabad", "Jinnah", 3.0, 2),
-    ("Jinnah", "Saddar", 2.5, 3), ("Korangi", "Malir", 8.0, 5),
+    # The balanced risk values intentionally include good, fair, poor and critical
+    # examples so the interface can demonstrate every condition colour.
+    ("Saddar", "Clifton", 4.2, 1), ("Saddar", "PECHS", 2.4, 1), ("Saddar", "Lyari", 3.5, 4),
+    ("Saddar", "Nazimabad", 5.2, 2), ("PECHS", "Shahrah-e-Faisal", 2.8, 2),
+    ("PECHS", "Gulshan", 5.0, 2), ("Clifton", "Korangi", 6.0, 3),
+    ("Shahrah-e-Faisal", "Airport", 7.0, 2), ("Shahrah-e-Faisal", "Malir", 8.2, 4),
+    ("Gulshan", "Airport", 7.2, 1), ("Gulshan", "North Nazimabad", 5.5, 1),
+    ("Nazimabad", "North Nazimabad", 2.1, 3), ("Nazimabad", "Jinnah", 3.0, 2),
+    ("Jinnah", "Saddar", 2.5, 1), ("Korangi", "Malir", 8.0, 4),
     ("Lyari", "Jinnah", 3.4, 4), ("Gulshan", "Shahrah-e-Faisal", 3.3, 2),
-    ("Gulshan", "Gulistan-e-Jauhar", 3.4, 3), ("Gulistan-e-Jauhar", "Airport", 5.1, 3),
-    ("PECHS", "Bahadurabad", 1.7, 2), ("Bahadurabad", "Gulshan", 3.0, 3),
+    ("Gulshan", "Gulistan-e-Jauhar", 3.4, 2), ("Gulistan-e-Jauhar", "Airport", 5.1, 2),
+    ("PECHS", "Bahadurabad", 1.7, 1), ("Bahadurabad", "Gulshan", 3.0, 1),
+    ("Clifton", "Jinnah", 5.4, 1), ("Korangi", "Airport", 12.5, 3),
+    ("Malir", "Airport", 5.4, 2), ("Gulistan-e-Jauhar", "Malir", 8.2, 2),
+    ("North Nazimabad", "Bahadurabad", 4.8, 3), ("Bahadurabad", "Shahrah-e-Faisal", 2.7, 2),
+    ("Lyari", "Clifton", 5.0, 5), ("Jinnah", "PECHS", 2.2, 1),
+    ("Jinnah", "Bahadurabad", 4.4, 2), ("Korangi", "Shahrah-e-Faisal", 8.5, 3),
+    ("Malir", "Gulistan-e-Jauhar", 6.2, 2), ("Nazimabad", "Gulshan", 4.1, 2),
+    ("Airport", "Jinnah", 8.1, 4),
 ]
 G = nx.Graph()
 

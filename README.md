@@ -212,9 +212,13 @@ This is an extensive working prototype, not a certified municipal system. Before
 ## Window-based Vibration AI
 A new window-analysis endpoint and Random Forest training pipeline are included. See `docs/VIBRATION_AI.md` for the API, CSV format, training command, and important validation limitations. The system does **not** ship a trained Karachi pothole vibration classifier; until a model is trained, the API returns a clearly marked heuristic event flag rather than pretending to identify potholes.
 
+### Area reports, map navigation and route briefings
+
+See `docs/MAP_WEATHER_AI_REPORT_GUIDE.md` for area-specific report filters, clickable record-to-map navigation, the map back button, the map-based ignore-rule picker, route-specific AI briefings and the six synthetic utility-map samples.
+
 ### Full-screen map, weather and utility networks
 
-Open **Live road map** from the sidebar. The dedicated map fills the browser window; press the Home icon in the top-right to return. The legend explains green / yellow / orange / red / grey road lines, red defect markers, dark junction dots and the bright-green route line. Road condition, defect status and defect type filters are independent. Click a feature for its details.
+Open **Live road map** from the sidebar. The dedicated map fills the browser window; use the Back to previous section button in the top-right to return. The legend explains green / yellow / orange / red / grey road lines, red defect markers, dark junction dots and the bright-green route line. Road condition, defect status and defect type filters are independent. Click a feature for its details.
 
 Open **Utility map layers** to add water, gas, drainage, sewer, power or telecom map data. Upload GeoJSON in WGS84 / EPSG:4326. QGIS can export shapefiles to GeoJSON. The layer is stored in the configured database and can be shown/hidden separately.
 
