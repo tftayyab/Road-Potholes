@@ -1,0 +1,318 @@
+# Paste this entire file into ONE Google Colab cell.
+# It clones your GitHub repository, asks for an optional online PostgreSQL URL,
+# checks the runtime GPU, selects a vision-capable Ollama model, and launches API + UI.
+import os, re, sys, time, shutil, subprocess, secrets, getpass
+from pathlib import Path
+
+try:
+    import requests
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "requests"], check=True)
+    import requests
+from IPython.display import display, HTML
+
+print("SMART ROAD INTELLIGENCE — GOOGLE COLAB LAUNCHER")
+repo_url = input("GitHub repository URL: ").strip()
+if not re.match(r"^https://github\.com/[^/]+/[^/]+(?:\.git)?/?$", repo_url):
+    raise ValueError("Enter a GitHub repository URL such as https://github.com/username/SmartRoadIntelligence")
+branch = input("Branch name (press Enter for the repository default): ").strip()
+use_upstream_detector = input("Also install the pretrained RDD-YOLO road-damage model from GitHub? [Y/n]: ").strip().lower() not in ("n", "no")
+github_token = getpass.getpass("GitHub token (optional; only needed for a private repository): ").strip()
+db_url = getpass.getpass("Online PostgreSQL URL (press Enter for temporary SQLite): ").strip()
+if db_url and not (db_url.startswith("postgresql://") or db_url.startswith("postgres://") or db_url.startswith("postgresql+psycopg://") or db_url.startswith("sqlite:///")):
+    raise ValueError("Database URL must start with postgresql://, postgres://, postgresql+psycopg://, or sqlite:///")
+admin_password = getpass.getpass("Set a strong admin password for this Colab session (12+ characters): ").strip()
+if len(admin_password) < 12:
+    raise ValueError("Use an admin password with at least 12 characters. It will not be printed.")
+
+# Stop old app/tunnel processes when this cell is run again in the same notebook.
+# Keep Ollama running so the large model does not need to be downloaded a second time.
+for process_name in ("backend", "frontend", "api_tunnel", "ui_tunnel"):
+    previous_process = globals().get(process_name)
+    try:
+        if previous_process is not None and previous_process.poll() is None:
+            previous_process.terminate()
+            previous_process.wait(timeout=8)
+    except Exception:
+        try:
+            previous_process.kill()
+            previous_process.wait(timeout=5)
+        except Exception:
+            pass
+for log_name in ("backend_log", "frontend_log"):
+    previous_log = globals().get(log_name)
+    try:
+        if previous_log is not None and not previous_log.closed:
+            previous_log.close()
+    except Exception:
+        pass
+
+WORKDIR = Path("/content/SmartRoadIntelligence")
+DATA_DIR = Path("/content/sri-data")
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+# Reuse the checkout if the cell is rerun in the same live runtime; keep SQLite and OSM cache outside Git.
+clone_env = os.environ.copy()
+clone_env["GIT_TERMINAL_PROMPT"] = "0"
+askpass_path = Path("/content/sri-git-askpass.sh")
+if github_token:
+    askpass_path.write_text('#!/bin/sh\ncase "$1" in *Username*) echo x-access-token ;; *Password*) echo "$SRI_GITHUB_TOKEN" ;; esac\n')
+    askpass_path.chmod(0o700)
+    clone_env["GIT_ASKPASS"] = str(askpass_path)
+    clone_env["SRI_GITHUB_TOKEN"] = github_token
+if WORKDIR.exists() and (WORKDIR / ".git").exists():
+    subprocess.run(["git", "remote", "set-url", "origin", repo_url], cwd=WORKDIR, env=clone_env, check=True)
+    if branch:
+        subprocess.run(["git", "fetch", "--depth", "1", "origin", branch], cwd=WORKDIR, env=clone_env, check=True)
+        subprocess.run(["git", "checkout", "-B", branch, "FETCH_HEAD"], cwd=WORKDIR, check=True)
+    else:
+        subprocess.run(["git", "pull", "--ff-only"], cwd=WORKDIR, env=clone_env, check=True)
+else:
+    if WORKDIR.exists():
+        shutil.rmtree(WORKDIR)
+    clone_cmd = ["git", "clone", "--depth", "1"]
+    if branch:
+        clone_cmd += ["--branch", branch]
+    clone_cmd += [repo_url, str(WORKDIR)]
+    subprocess.run(clone_cmd, env=clone_env, check=True)
+clone_env.pop("SRI_GITHUB_TOKEN", None)
+clone_env.pop("GIT_ASKPASS", None)
+if askpass_path.exists():
+    askpass_path.unlink()
+if not (WORKDIR / "backend" / "app" / "main.py").exists():
+    raise FileNotFoundError("The GitHub repository does not contain backend/app/main.py. Upload the complete project ZIP contents to the repository root first.")
+
+# GPU probe: select based on available VRAM, not only the GPU model name.
+gpu_info = "CPU-only runtime"
+vram_total_gb = 0.0
+vram_free_gb = 0.0
+try:
+    probe = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10)
+    if probe.returncode == 0 and probe.stdout.strip():
+        gpu_info = probe.stdout.strip().splitlines()[0]
+        parts = [part.strip().replace(",", "") for part in gpu_info.split(",")]
+        if len(parts) >= 3:
+            vram_total_gb = float(parts[1]) / 1024
+            vram_free_gb = float(parts[2]) / 1024
+except Exception:
+    pass
+# Model choice is based on FREE VRAM, leaving headroom for the runtime and context cache.
+if vram_free_gb >= 27:
+    model = "qwen3.5:35b"
+elif vram_free_gb >= 23:
+    model = "qwen3.5:27b"
+elif vram_free_gb >= 10:
+    model = "qwen3.5:9b"
+elif vram_free_gb >= 6:
+    model = "qwen3.5:4b"
+elif vram_free_gb >= 4.5:
+    model = "qwen3.5:2b"
+else:
+    model = "qwen3.5:0.8b"
+print("Detected runtime:", gpu_info)
+print("Total VRAM:", round(vram_total_gb, 1), "GB" if vram_total_gb else "(no NVIDIA GPU detected)")
+print("Free VRAM used for model selection:", round(vram_free_gb, 1), "GB")
+print("Selected Ollama vision-language model:", model)
+
+# Optional reuse of the existing RDD-YOLO road-damage project. We only use its
+# pretrained checkpoint and model package; this app's own backend/frontend are
+# not replaced. Read the upstream AGPL-3.0 terms before modifying/redistributing.
+RDD_ROOT = Path("/content/RDD-YOLO-upstream")
+YOLO_CHECKPOINT = WORKDIR / "models" / "road_damage.pt"
+if use_upstream_detector:
+    try:
+        if not (RDD_ROOT / ".git").exists():
+            if RDD_ROOT.exists():
+                shutil.rmtree(RDD_ROOT)
+            subprocess.run(["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse",
+                            "https://github.com/ethical0101/RDD-YOLO.git", str(RDD_ROOT)], check=True)
+            subprocess.run(["git", "sparse-checkout", "set", "models/weights", "rdd_yolo"], cwd=RDD_ROOT, check=True)
+        # Ensure Git LFS assets are materialised rather than leaving small pointer files.
+        lfs_check = subprocess.run(["git", "lfs", "version"], capture_output=True, text=True)
+        if lfs_check.returncode != 0:
+            try:
+                subprocess.run(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq git-lfs"],
+                               check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+        if subprocess.run(["git", "lfs", "version"], capture_output=True).returncode == 0:
+            subprocess.run(["git", "lfs", "install"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "lfs", "pull"], cwd=RDD_ROOT, check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        candidates = [p for p in (RDD_ROOT / "models" / "weights").rglob("*.pt")
+                      if p.is_file() and p.stat().st_size > 5 * 1024 * 1024]
+        if candidates:
+            # Prefer the latest/extended YOLO26s checkpoint when checkpoint names are informative.
+            candidates.sort(key=lambda p: ("f2" in p.name.lower(), "best" in p.name.lower(), p.stat().st_size), reverse=True)
+            YOLO_CHECKPOINT = candidates[0]
+            print("RDD-YOLO checkpoint selected:", YOLO_CHECKPOINT.name, "(", round(YOLO_CHECKPOINT.stat().st_size/1024/1024), "MB )")
+        else:
+            print("No downloaded .pt checkpoint was found (the upstream web demo may use ONNX). YOLO will remain disabled.")
+    except Exception as exc:
+        print("WARNING: RDD-YOLO could not be downloaded:", exc)
+        print("The rest of the application will still run; Ollama vision remains available.")
+
+# Ollama is an optional AI service. The rest of the app still starts if model setup fails.
+ollama_process = globals().get("ollama_process")
+ollama_ready = False
+try:
+    if shutil.which("ollama") is None:
+        subprocess.run(["bash", "-lc", "curl -fsSL https://ollama.com/install.sh | sh"], check=True)
+    # Reuse a healthy Ollama server if the notebook cell is being run again.
+    try:
+        requests.get("http://127.0.0.1:11434/api/tags", timeout=2).raise_for_status()
+        ollama_ready = True
+    except Exception:
+        ollama_ready = False
+    if not ollama_ready:
+        ollama_process = subprocess.Popen(["ollama", "serve"], stdout=open("/content/ollama.log", "w"), stderr=subprocess.STDOUT)
+    for _ in range(45):
+        try:
+            requests.get("http://127.0.0.1:11434/api/tags", timeout=2).raise_for_status()
+            ollama_ready = True
+            break
+        except Exception:
+            time.sleep(2)
+    if not ollama_ready:
+        raise RuntimeError("Ollama server did not become ready")
+    pulled = subprocess.run(["ollama", "pull", model], text=True)
+    if pulled.returncode != 0 and model != "qwen3.5:0.8b":
+        print("Selected model download failed; trying qwen3.5:0.8b instead.")
+        model = "qwen3.5:0.8b"
+        subprocess.run(["ollama", "pull", model], check=True)
+    elif pulled.returncode != 0:
+        raise RuntimeError("Ollama could not download the fallback vision model")
+except Exception as exc:
+    ollama_ready = False
+    model = ""
+    print("WARNING: Ollama setup was not completed:", exc)
+    print("The dashboard and backend will still start. AI features will show as unavailable.")
+
+# Colab normally includes Node.js. Install it only when absent / too old.
+node_ok = False
+try:
+    node_version = subprocess.check_output(["node", "--version"], text=True).strip()
+    major = int(re.search(r"v(\d+)", node_version).group(1))
+    node_ok = major >= 20
+except Exception:
+    pass
+if not node_ok:
+    subprocess.run(["bash", "-lc", "curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs"], check=True)
+
+# Runtime environment (secrets are never printed).
+env = os.environ.copy()
+if db_url:
+    env["DATABASE_URL"] = db_url
+else:
+    env["DATABASE_URL"] = "sqlite:////content/sri-data/smartroad.db"
+env["SMARTROAD_GRAPH_CACHE"] = str(DATA_DIR / "karachi_osm_network.json")
+env["UPLOAD_DIR"] = str(DATA_DIR / "uploads")
+env["JWT_SECRET"] = secrets.token_urlsafe(48)
+env["ADMIN_EMAIL"] = "admin@smartroad.local"
+env["ADMIN_PASSWORD"] = admin_password
+env["ROTATE_ADMIN_PASSWORD"] = "1"
+env["OLLAMA_BASE_URL"] = "http://127.0.0.1:11434"
+env["OLLAMA_MODEL"] = model
+env["YOLO_MODEL_PATH"] = str(YOLO_CHECKPOINT) if YOLO_CHECKPOINT.is_file() else ""
+env["RDD_YOLO_ROOT"] = str(RDD_ROOT) if RDD_ROOT.exists() else ""
+env["OLLAMA_NUM_PARALLEL"] = "1"
+env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+env["OLLAMA_KEEP_ALIVE"] = "10m"
+env["CORS_ORIGINS"] = "*"
+env["PYTHONUNBUFFERED"] = "1"
+
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "backend/requirements.txt"], cwd=WORKDIR, check=True)
+if env["YOLO_MODEL_PATH"]:
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "backend/requirements-vision.txt"], cwd=WORKDIR, check=True)
+        print("Optional YOLO inference dependencies installed.")
+    except Exception as exc:
+        print("WARNING: YOLO dependencies could not be installed; disabling the detector:", exc)
+        env["YOLO_MODEL_PATH"] = ""
+try:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "osmnx>=2.0,<3.0"], check=True)
+    print("OSMnx installed: real Karachi road-network import is available in System Settings.")
+except Exception as exc:
+    print("WARNING: OSMnx could not be installed; the demonstration graph still works:", exc)
+subprocess.run(["npm", "install", "--no-audit", "--no-fund"], cwd=WORKDIR / "frontend", check=True)
+
+# Start the FastAPI service.
+backend_log = open("/content/sri-backend.log", "w")
+backend = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"],
+                           cwd=WORKDIR / "backend", env=env, stdout=backend_log, stderr=subprocess.STDOUT)
+api_ready = False
+for _ in range(60):
+    try:
+        requests.get("http://127.0.0.1:8000/api/health", timeout=3).raise_for_status()
+        api_ready = True
+        break
+    except Exception:
+        time.sleep(2)
+if not api_ready:
+    print(Path("/content/sri-backend.log").read_text(errors="ignore")[-5000:])
+    raise RuntimeError("Backend did not start. See /content/sri-backend.log")
+
+# Install Cloudflare Quick Tunnel to expose the Colab localhost services.
+cloudflared = shutil.which("cloudflared")
+if not cloudflared:
+    subprocess.run(["bash", "-lc", "wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared"], check=True)
+    cloudflared = "/usr/local/bin/cloudflared"
+
+def start_tunnel(port, log_path):
+    log = open(log_path, "w")
+    process = subprocess.Popen([cloudflared, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+                               stdout=log, stderr=subprocess.STDOUT)
+    url = None
+    for _ in range(90):
+        time.sleep(2)
+        content = Path(log_path).read_text(errors="ignore") if Path(log_path).exists() else ""
+        match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", content)
+        if match:
+            url = match.group(0)
+            break
+        if process.poll() is not None:
+            break
+    if not url:
+        raise RuntimeError(f"Could not create Cloudflare tunnel for port {port}. Check {log_path}.")
+    return process, url
+
+api_tunnel, api_url = start_tunnel(8000, "/content/sri-api-tunnel.log")
+# Vite reads VITE_API_BASE at process start. Point the remote browser to the API tunnel.
+frontend_env = env.copy()
+frontend_env["VITE_API_BASE"] = api_url
+# Build the optimized production frontend after the API tunnel URL is known.
+# Serving static assets avoids exposing Vite's development server/HMR over a public tunnel.
+subprocess.run(["npm", "run", "build"], cwd=WORKDIR / "frontend", env=frontend_env, check=True)
+frontend_log = open("/content/sri-frontend.log", "w")
+frontend = subprocess.Popen([sys.executable, "-m", "http.server", "5173", "--bind", "0.0.0.0",
+                             "--directory", str(WORKDIR / "frontend" / "dist")],
+                           cwd=WORKDIR, env=frontend_env, stdout=frontend_log, stderr=subprocess.STDOUT)
+ui_ready = False
+for _ in range(45):
+    try:
+        requests.get("http://127.0.0.1:5173", timeout=3).raise_for_status()
+        ui_ready = True
+        break
+    except Exception:
+        time.sleep(2)
+if not ui_ready:
+    print(Path("/content/sri-frontend.log").read_text(errors="ignore")[-5000:])
+    raise RuntimeError("Frontend did not start. See /content/sri-frontend.log")
+ui_tunnel, ui_url = start_tunnel(5173, "/content/sri-ui-tunnel.log")
+
+print("\nPROJECT STARTED")
+print("GPU:", gpu_info)
+print("Ollama model:", model or "not available")
+print("YOLO road-damage detector:", Path(env["YOLO_MODEL_PATH"]).name if env.get("YOLO_MODEL_PATH") else "not available (Ollama image review still works)")
+print("Database:", "online PostgreSQL configured" if db_url else "SQLite stored in /content/sri-data for this live runtime")
+print("Admin email: admin@smartroad.local")
+print("Admin password: the password you entered above (hidden)")
+print("Frontend:", ui_url)
+print("Backend API:", api_url)
+print("API docs:", api_url + "/docs")
+print("Keep this Colab runtime running while using the app. Quick Tunnel URLs change when the cell runs again.")
+display(HTML(f'''<div style="font-family:Arial;padding:14px;border:1px solid #dbe8e4;border-radius:12px">
+<h3 style="margin:0 0 12px;color:#176f60">Smart Road Intelligence is running</h3>
+<p><a href="{ui_url}" target="_blank">Open RoadIntel dashboard</a></p>
+<p><a href="{api_url}/docs" target="_blank">Open API documentation</a></p>
+<p style="color:#63736e;font-size:13px">Do not share these public temporary links or your database credentials.</p></div>'''))

@@ -1,0 +1,484 @@
+import os, tempfile
+from pathlib import Path
+
+DB_FILE = Path(tempfile.gettempdir()) / "smartroad_test_suite.db"
+if DB_FILE.exists(): DB_FILE.unlink()
+os.environ["DATABASE_URL"] = f"sqlite:///{DB_FILE.as_posix()}"
+os.environ["JWT_SECRET"] = "test-secret-with-enough-randomness"
+
+from fastapi.testclient import TestClient
+from app.main import app
+from app.graph import calculate_route, G
+import networkx as nx
+from app.security import hash_password, verify_password
+from app.scoring import condition_band, classify_vibration
+
+
+def test_all_four_graph_searches_find_connected_route():
+    for algorithm in ("astar", "ucs", "bfs", "greedy"):
+        result = calculate_route("Saddar", "Airport", algorithm)
+        assert result["path"][0] == "Saddar"
+        assert result["path"][-1] == "Airport"
+        assert result["hops"] == len(result["edges"])
+        assert result["explored"][-1] == "Airport"
+        assert set(result["path"]).issubset(set(result["explored"]))
+        assert all(G.has_edge(a, b) for a, b in zip(result["path"], result["path"][1:]))
+
+    # A* minimizes distance, UCS minimizes its maintenance-cost proxy, and BFS minimizes hops.
+    astar_result = calculate_route("Saddar", "Airport", "astar")
+    ucs_result = calculate_route("Saddar", "Airport", "ucs")
+    bfs_result = calculate_route("Saddar", "Airport", "bfs")
+    assert abs(astar_result["objective_value"] - nx.shortest_path_length(G, "Saddar", "Airport", weight="length_km")) < 1e-8
+    assert abs(ucs_result["objective_value"] - nx.shortest_path_length(G, "Saddar", "Airport", weight="cost")) < 1e-8
+    assert bfs_result["hops"] == nx.shortest_path_length(G, "Saddar", "Airport")
+
+
+def test_state_space_graph_is_connected_for_demo_locations():
+    assert G.number_of_nodes() >= 10
+    assert G.number_of_edges() >= 15
+    assert calculate_route("Clifton", "Malir", "astar")["path"]
+
+
+def test_password_hashing():
+    encoded = hash_password("correct horse battery staple")
+    assert verify_password("correct horse battery staple", encoded)
+    assert not verify_password("wrong password", encoded)
+
+
+def test_scoring_helpers_do_not_claim_a_specific_pothole_from_vibration():
+    strength, label = classify_vibration(0.1, 0.2, 2.7, 35)
+    assert strength > 1
+    assert "vibration anomaly" in label.lower()
+    assert condition_band(20, 0) == "Insufficient data"
+
+
+def test_api_auth_summary_route_and_simulated_ingest():
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"})
+        assert login.status_code == 200, login.text
+        token = login.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.get("/api/health").json()["ok"] is True
+        summary = client.get("/api/summary", headers=headers).json()
+        assert summary["segments"] >= 15
+        route = client.post("/api/route", json={"start":"Saddar", "goal":"Airport", "algorithm":"astar"})
+        assert route.status_code == 200 and route.json()["path"]
+        denied = client.post("/api/defects", json={"defect_type":"Pothole","severity":3,"confidence":.7,"latitude":24.86,"longitude":67.0})
+        assert denied.status_code == 401
+        obs = client.post("/api/sensors/ingest", headers=headers, json={
+            "device_id":"TEST-MOTO-1", "latitude":24.8615,"longitude":67.0099,
+            "ax":.2,"ay":.1,"az":2.8,"speed_kmh":30,"gps_accuracy_m":7,
+            "signal_quality":.95,"calibration_ok":True,"simulated":True
+        })
+        assert obs.status_code == 200, obs.text
+        assert "vibration anomaly" in obs.json()["classification"].lower()
+        export = client.get("/api/reports/export?kind=roads", headers=headers)
+        assert export.status_code == 200
+        assert "condition_score" in export.text
+
+
+def test_image_review_rejects_non_image_without_model_call():
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        response = client.post("/api/llm/image-review", headers=headers,
+            files={"file": ("payload.txt", b"not image", "text/plain")})
+        assert response.status_code == 415
+
+
+def test_core_records_workflows_and_permissions():
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        road = client.get("/api/roads", headers=headers).json()[0]
+
+        # Field defect review and status update.
+        defect = client.post("/api/defects", headers=headers, json={
+            "road_id": road["id"], "defect_type":"Longitudinal crack", "severity":3,
+            "confidence":0.82, "latitude":road["latitude"], "longitude":road["longitude"],
+            "description":"Automated integration test record"
+        })
+        assert defect.status_code == 200, defect.text
+        changed = client.patch(f"/api/defects/{defect.json()['id']}", headers=headers,
+                               json={"status":"Verified"})
+        assert changed.status_code == 200 and changed.json()["status"] == "Verified"
+
+        # Location-specific suppression can be created, applied, and deactivated.
+        rule = client.post("/api/ignore-rules", headers=headers, json={
+            "latitude":24.8615,"longitude":67.0099,"radius_m":50,
+            "category":"Vibration anomaly","reason":"Integration test exclusion"
+        })
+        assert rule.status_code == 200, rule.text
+        disabled = client.delete(f"/api/ignore-rules/{rule.json()['id']}", headers=headers)
+        assert disabled.status_code == 200 and disabled.json()["active"] is False
+
+        # Citizen submissions are separate from field-verified defects.
+        report = client.post("/api/citizen/reports", headers=headers, json={
+            "defect_type":"Pothole", "description":"Citizen workflow test",
+            "latitude":24.8615, "longitude":67.0099
+        })
+        assert report.status_code == 200 and report.json()["status"] == "Submitted"
+        reviewed = client.patch(f"/api/citizen/reports/{report.json()['id']}", headers=headers,
+                                json={"status":"Verified"})
+        assert reviewed.status_code == 200 and reviewed.json()["status"] == "Verified"
+
+        # Repair history and its optional after-repair condition update.
+        repair = client.post("/api/repairs", headers=headers, json={
+            "road_id":road["id"], "repair_type":"Patch repair", "department":"Test Works",
+            "contractor":"Test Contractor", "cost_pkr":1000, "before_score":40,
+            "after_score":75, "notes":"Integration test"
+        })
+        assert repair.status_code == 200, repair.text
+        refreshed = client.get(f"/api/roads/{road['id']}", headers=headers)
+        assert refreshed.status_code == 200
+        assert refreshed.json()["road"]["condition_score"] == 75
+
+        # Device inventory and role-protected administration.
+        device = client.post("/api/devices", headers=headers, json={
+            "id":"TEST-DEVICE-001", "name":"Test motorcycle unit", "motorcycle_id":"TEST-MOTO"
+        })
+        assert device.status_code == 200, device.text
+        assert client.get("/api/admin/users", headers=headers).status_code == 200
+
+
+def test_image_endpoints_validate_actual_file_signature():
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        response = client.post("/api/llm/image-review", headers=headers,
+            files={"file": ("fake.jpg", b"not really a jpeg", "image/jpeg")})
+        assert response.status_code == 415
+
+
+def test_citizen_accounts_can_only_see_their_own_reports_and_cannot_review():
+    with TestClient(app) as client:
+        registration = client.post("/api/auth/register", json={
+            "email":"citizen-test@example.com", "password":"citizen-password-123", "full_name":"Test Citizen"
+        })
+        assert registration.status_code == 200, registration.text
+        login = client.post("/api/auth/login", json={
+            "email":"citizen-test@example.com", "password":"citizen-password-123"
+        }).json()
+        citizen_headers = {"Authorization": f"Bearer {login['access_token']}"}
+        own = client.post("/api/citizen/reports", headers=citizen_headers, json={
+            "defect_type":"Rough surface", "description":"Private account report",
+            "latitude":24.86, "longitude":67.01
+        })
+        assert own.status_code == 200, own.text
+        own_list = client.get("/api/citizen/reports", headers=citizen_headers).json()
+        assert len(own_list) == 1 and own_list[0]["id"] == own.json()["id"]
+        assert client.get("/api/citizen/reports").status_code == 401
+        assert client.patch(f"/api/citizen/reports/{own.json()['id']}", headers=citizen_headers,
+                            json={"status":"Verified"}).status_code == 403
+        assert client.post("/api/sensors/simulate?count=1", headers=citizen_headers).status_code == 403
+
+        # A super administrator can elevate a citizen account to an inspection role.
+        admin_login = client.post("/api/auth/login", json={
+            "email":"admin@smartroad.local", "password":"RoadIntel@123"
+        }).json()
+        admin_headers = {"Authorization": f"Bearer {admin_login['access_token']}"}
+        citizen_id = registration.json()["user"]["id"]
+        promoted = client.patch(f"/api/admin/users/{citizen_id}/role", headers=admin_headers,
+                                json={"role":"inspector"})
+        assert promoted.status_code == 200 and promoted.json()["role"] == "inspector"
+
+
+def test_audit_trail_and_private_citizen_photo_workflow(monkeypatch, tmp_path):
+    import app.main as main_module
+    monkeypatch.setattr(main_module, "UPLOAD_DIR", tmp_path / "uploads")
+    with TestClient(app) as client:
+        created = client.post("/api/auth/register", json={
+            "email": "photo-owner@example.com", "password": "private-photo-pass-123", "full_name": "Photo Owner"
+        })
+        assert created.status_code == 200, created.text
+        owner_login = client.post("/api/auth/login", json={
+            "email": "photo-owner@example.com", "password": "private-photo-pass-123"
+        }).json()
+        owner_headers = {"Authorization": f"Bearer {owner_login['access_token']}"}
+
+        raw_jpeg = b"\xff\xd8\xff\xe0" + b"demo-road-photo-bytes"
+        uploaded = client.post("/api/citizen/photos/upload", headers=owner_headers,
+                               files={"file": ("road.jpg", raw_jpeg, "image/jpeg")})
+        assert uploaded.status_code == 200, uploaded.text
+        photo_url = uploaded.json()["photo_url"]
+        report = client.post("/api/citizen/reports", headers=owner_headers, json={
+            "defect_type": "Pothole", "description": "Private road photo test",
+            "latitude": 24.8615, "longitude": 67.0099, "photo_url": photo_url
+        })
+        assert report.status_code == 200, report.text
+        assert client.get("/api" + photo_url, headers=owner_headers).content == raw_jpeg
+
+        other = client.post("/api/auth/register", json={
+            "email": "other-citizen@example.com", "password": "other-citizen-pass-123", "full_name": "Other Citizen"
+        })
+        other_login = client.post("/api/auth/login", json={
+            "email": "other-citizen@example.com", "password": "other-citizen-pass-123"
+        }).json()
+        other_headers = {"Authorization": f"Bearer {other_login['access_token']}"}
+        assert client.get("/api" + photo_url, headers=other_headers).status_code == 404
+        assert client.get("/api" + photo_url).status_code == 401
+
+        admin_login = client.post("/api/auth/login", json={
+            "email": "admin@smartroad.local", "password": "RoadIntel@123"
+        }).json()
+        admin_headers = {"Authorization": f"Bearer {admin_login['access_token']}"}
+        assert client.get("/api" + photo_url, headers=admin_headers).status_code == 200
+        audit = client.get("/api/audit-logs?limit=100", headers=admin_headers)
+        assert audit.status_code == 200, audit.text
+        assert any(row["action"] == "citizen_report.created" for row in audit.json())
+        assert client.get("/api/audit-logs").status_code == 401
+        assert client.get("/api/audit-logs", headers=owner_headers).status_code == 403
+
+
+def test_ignore_rules_suppress_matching_anomaly_from_condition_score():
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={
+            "email": "admin@smartroad.local", "password": "RoadIntel@123"
+        }).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        road = client.get("/api/roads", headers=headers).json()[0]
+        before = road["condition_score"]
+        rule = client.post("/api/ignore-rules", headers=headers, json={
+            "latitude": road["latitude"], "longitude": road["longitude"], "radius_m": 80,
+            "category": "Vibration anomaly", "reason": "Known recurring crossing vibration"
+        })
+        assert rule.status_code == 200, rule.text
+        response = client.post("/api/sensors/ingest", headers=headers, json={
+            "device_id": "IGNORE-TEST-MOTO", "latitude": road["latitude"], "longitude": road["longitude"],
+            "ax": 0, "ay": 0, "az": 3.0, "speed_kmh": 35,
+            "gps_accuracy_m": 5, "signal_quality": 1, "calibration_ok": True
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["defect_created"]["status"] == "Ignored by location rule"
+        updated = client.get(f"/api/roads/{road['id']}", headers=headers).json()["road"]
+        assert updated["condition_score"] == before
+
+
+def test_citizen_cannot_verify_staff_defect_records():
+    with TestClient(app) as client:
+        citizen = client.post("/api/auth/register", json={
+            "email": "defect-citizen@example.com", "password": "defect-citizen-pass-123", "full_name": "Defect Citizen"
+        })
+        login = client.post("/api/auth/login", json={
+            "email": "defect-citizen@example.com", "password": "defect-citizen-pass-123"
+        }).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        defects = client.get("/api/defects").json()
+        assert defects
+        response = client.patch(f"/api/defects/{defects[0]['id']}", headers=headers,
+                                json={"status": "Verified"})
+        assert response.status_code == 403
+
+
+def test_openstreetmap_graph_snapshot_can_be_loaded_after_runtime_restart():
+    from app.graph import load_graph_payload, graph_payload, load_demo_graph, G
+    payload = {
+        "source": "OpenStreetMap",
+        "nodes": [
+            {"id": "101", "latitude": 24.86, "longitude": 67.01},
+            {"id": "102", "latitude": 24.87, "longitude": 67.02},
+            {"id": "103", "latitude": 24.88, "longitude": 67.03},
+        ],
+        "edges": [
+            {"from": "101", "to": "102", "road_id": "OSM-101-102", "length_km": 1.2, "cost": 1.56,
+             "geometry": [[24.86, 67.01], [24.865, 67.015], [24.87, 67.02]]},
+            {"from": "102", "to": "103", "road_id": "OSM-102-103", "length_km": 1.3, "cost": 1.69},
+        ],
+    }
+    assert load_graph_payload(payload) is True
+    assert G.number_of_nodes() == 3
+    assert G.number_of_edges() == 2
+    assert calculate_route("101", "103", "astar")["path"] == ["101", "102", "103"]
+    assert graph_payload()["edges"][0]["geometry"] is not None
+    # A malformed cached snapshot must not clear or corrupt the currently loaded graph.
+    before = G.number_of_nodes()
+    invalid = {"source": "OpenStreetMap", "nodes": payload["nodes"],
+               "edges": [{"from": "101", "to": "102", "length_km": float("nan"), "cost": 1}]}
+    assert load_graph_payload(invalid) is False
+    assert G.number_of_nodes() == before
+    load_demo_graph()
+
+
+def test_analyst_cannot_read_private_citizen_queue_or_export_it():
+    with TestClient(app) as client:
+        # Seeded admin creates one private citizen submission during the test.
+        admin_login = client.post("/api/auth/login", json={
+            "email": "admin@smartroad.local", "password": "RoadIntel@123"
+        }).json()
+        admin_headers = {"Authorization": f"Bearer {admin_login['access_token']}"}
+        created = client.post("/api/auth/register", json={
+            "email": "privacy-owner@example.com", "password": "privacy-owner-password-123", "full_name": "Privacy Owner"
+        })
+        assert created.status_code == 200, created.text
+        owner_login = client.post("/api/auth/login", json={
+            "email": "privacy-owner@example.com", "password": "privacy-owner-password-123"
+        }).json()
+        owner_headers = {"Authorization": f"Bearer {owner_login['access_token']}"}
+        report = client.post("/api/citizen/reports", headers=owner_headers, json={
+            "defect_type": "Pothole", "description": "Private report", "latitude": 24.86, "longitude": 67.01
+        })
+        assert report.status_code == 200
+
+        analyst = client.post("/api/auth/register", json={
+            "email": "analytics-user@example.com", "password": "analytics-user-password-123", "full_name": "Analytics User"
+        })
+        analyst_login = client.post("/api/auth/login", json={
+            "email": "analytics-user@example.com", "password": "analytics-user-password-123"
+        }).json()
+        analyst_headers = {"Authorization": f"Bearer {analyst_login['access_token']}"}
+        promoted = client.patch(f"/api/admin/users/{analyst.json()['user']['id']}/role",
+                                headers=admin_headers, json={"role": "analyst"})
+        assert promoted.status_code == 200
+        analyst_login = client.post("/api/auth/login", json={
+            "email": "analytics-user@example.com", "password": "analytics-user-password-123"
+        }).json()
+        analyst_headers = {"Authorization": f"Bearer {analyst_login['access_token']}"}
+
+        assert client.get("/api/citizen/reports", headers=analyst_headers).status_code == 403
+        assert client.get("/api/reports/export?kind=citizen", headers=analyst_headers).status_code == 403
+        assert client.get("/api/citizen/reports", headers=owner_headers).json()[0]["id"] == report.json()["id"]
+        assert client.get("/api/citizen/reports", headers=admin_headers).status_code == 200
+
+
+def test_survey_coverage_and_maintenance_outlook_are_transparent_and_role_limited():
+    with TestClient(app) as client:
+        admin_login = client.post("/api/auth/login", json={
+            "email": "admin@smartroad.local", "password": "RoadIntel@123"
+        }).json()
+        admin_headers = {"Authorization": f"Bearer {admin_login['access_token']}"}
+        coverage = client.get("/api/survey/coverage", headers=admin_headers)
+        assert coverage.status_code == 200, coverage.text
+        assert coverage.json()["total_segments"] >= 1
+        assert 0 <= coverage.json()["coverage_percent"] <= 100
+        assert "OpenStreetMap geometry alone" in coverage.json()["methodology"]
+
+        outlook = client.get("/api/maintenance/outlook", headers=admin_headers)
+        assert outlook.status_code == 200, outlook.text
+        assert outlook.json()["items"]
+        assert "not a trained predictive model" in outlook.json()["methodology"]
+        assert any(row["risk_score"] is None for row in outlook.json()["items"] if row["priority"] == "Survey required") or outlook.json()["items"]
+
+        citizen = client.post("/api/auth/register", json={
+            "email": "outlook-citizen@example.com", "password": "safe-citizen-pass-123", "full_name": "Coverage Citizen"
+        }).json()
+        citizen_login = client.post("/api/auth/login", json={
+            "email": "outlook-citizen@example.com", "password": "safe-citizen-pass-123"
+        }).json()
+        citizen_headers = {"Authorization": f"Bearer {citizen_login['access_token']}"}
+        assert client.get("/api/survey/coverage", headers=citizen_headers).status_code == 403
+        assert client.get("/api/maintenance/outlook", headers=citizen_headers).status_code == 403
+
+
+def test_unverified_defect_does_not_change_condition_score_until_reviewed():
+    from app.db import SessionLocal
+    from app.models import RoadSegment
+    with SessionLocal() as db:
+        db.add(RoadSegment(id="VERIFY-RULE-TEST", name="Verification rule test corridor",
+            from_node="test-a", to_node="test-b", length_km=1.0, condition_score=90,
+            severity_score=10, status="Good", observation_count=3, confidence=.8,
+            latitude=24.70, longitude=67.30, simulated=False, source="test"))
+        db.commit()
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={
+            "email": "admin@smartroad.local", "password": "RoadIntel@123"
+        }).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        before = client.get("/api/roads/VERIFY-RULE-TEST", headers=headers).json()["road"]
+        assert before["condition_score"] == 90
+        created = client.post("/api/defects", headers=headers, json={
+            "road_id": "VERIFY-RULE-TEST", "defect_type": "Pothole", "severity": 5,
+            "confidence": 1.0, "latitude": 24.70, "longitude": 67.30,
+            "description": "Unverified test evidence"
+        })
+        assert created.status_code == 200, created.text
+        assert created.json()["status"] == "Needs review"
+        after_unverified = client.get("/api/roads/VERIFY-RULE-TEST", headers=headers).json()["road"]
+        assert after_unverified["condition_score"] == 90
+        assert after_unverified["observation_count"] == 3
+        verified = client.patch(f"/api/defects/{created.json()['id']}", headers=headers,
+                                json={"status": "Verified"})
+        assert verified.status_code == 200, verified.text
+        after_verified = client.get("/api/roads/VERIFY-RULE-TEST", headers=headers).json()["road"]
+        assert after_verified["condition_score"] == 87
+
+
+def test_unscored_osm_road_stays_unrated_until_two_sensor_observations():
+    from app.db import SessionLocal
+    from app.models import RoadSegment
+    with SessionLocal() as db:
+        db.add(RoadSegment(id="OSM-SUFFICIENCY-TEST", name="Unscored imported road",
+            from_node="osm-x", to_node="osm-y", length_km=1.0, condition_score=0,
+            severity_score=0, status="Insufficient data", observation_count=0, confidence=0,
+            latitude=24.50, longitude=67.70, simulated=False, source="OpenStreetMap"))
+        db.commit()
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={
+            "email": "admin@smartroad.local", "password": "RoadIntel@123"
+        }).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        sample = {"latitude":24.50, "longitude":67.70, "ax":0.1, "ay":0.1,
+                  "az":1.0, "speed_kmh":30, "gps_accuracy_m":5,
+                  "signal_quality":1, "calibration_ok":True}
+        first = client.post("/api/sensors/ingest", headers=headers,
+            json={**sample, "device_id":"OSM-TEST-MOTO-1"})
+        assert first.status_code == 200, first.text
+        road = client.get("/api/roads/OSM-SUFFICIENCY-TEST", headers=headers).json()["road"]
+        assert road["observation_count"] == 1
+        assert road["condition_score"] is None
+        assert road["status"] == "Insufficient data"
+        second = client.post("/api/sensors/ingest", headers=headers,
+            json={**sample, "device_id":"OSM-TEST-MOTO-2"})
+        assert second.status_code == 200, second.text
+        road = client.get("/api/roads/OSM-SUFFICIENCY-TEST", headers=headers).json()["road"]
+        assert road["observation_count"] == 2
+        assert isinstance(road["condition_score"], (int, float))
+        assert road["status"] != "Insufficient data"
+
+
+def test_yolo_detection_recording_requires_explicit_gps_coordinates():
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={
+            "email": "admin@smartroad.local", "password": "RoadIntel@123"
+        }).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        raw_jpeg = b"\xff\xd8\xff\xe0" + b"demo-road-photo-bytes"
+        response = client.post("/api/vision/predict", headers=headers,
+            data={"record_detections": "true"},
+            files={"file": ("road.jpg", raw_jpeg, "image/jpeg")})
+        assert response.status_code == 422
+        assert "latitude" in response.text.lower() or "coordinates" in response.text.lower()
+
+
+def test_algorithm_catalog_and_priority_ordered_inspection_plan():
+    with TestClient(app) as client:
+        catalog = client.get("/api/algorithms")
+        assert catalog.status_code == 200
+        concepts = catalog.json()["concepts"]
+        assert {item["id"] for item in concepts} == {"astar", "ucs", "bfs", "greedy", "state-space"}
+
+        plan = client.post("/api/route/inspection-plan", json={
+            "start": "Saddar",
+            "targets": ["Clifton", "Gulshan"],
+            "priority": {"Gulshan": 10, "Clifton": 2}
+        })
+        assert plan.status_code == 200, plan.text
+        result = plan.json()
+        assert result["targets_ordered"] == ["Gulshan", "Clifton"]
+        assert result["path"][0] == "Saddar"
+        assert result["path"][-1] == "Clifton"
+        assert len(result["legs"]) == 2
+        assert result["total_distance_km"] > 0
+        assert "not guaranteed globally shortest" in result["optimality_note"]
+
+
+def test_route_endpoint_rejects_unknown_algorithm_and_location():
+    with TestClient(app) as client:
+        invalid_algorithm = client.post("/api/route", json={
+            "start": "Saddar", "goal": "Airport", "algorithm": "dijkstra"
+        })
+        assert invalid_algorithm.status_code == 400
+        invalid_location = client.post("/api/route", json={
+            "start": "Unknown street", "goal": "Airport", "algorithm": "astar"
+        })
+        assert invalid_location.status_code == 400

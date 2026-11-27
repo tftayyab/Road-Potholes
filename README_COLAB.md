@@ -1,0 +1,48 @@
+# Google Colab: single-cell launcher
+
+1. Upload the complete project contents to your GitHub repository root (or make the repository private and provide a GitHub token when asked).
+2. In Google Colab, select **Runtime → Change runtime type → GPU** when one is available.
+3. Copy the entire `colab_launcher.py` file into a single Colab code cell and run it.
+4. Enter the GitHub repository URL and optional branch name. The cell asks whether to fetch a pretrained road-damage checkpoint from the public RDD-YOLO GitHub repository (you can answer `n` to skip it). Then enter an optional GitHub token, optional online PostgreSQL URL and a strong administrator password. The token, database URL and password are requested with hidden input.
+5. The cell clones/pulls your app, checks free GPU VRAM, selects a vision-capable Qwen3.5 model, installs Ollama, and optionally downloads an RDD-YOLO checkpoint plus its inference dependency. It starts FastAPI, builds the optimized Vite frontend, serves static production files, and creates temporary Cloudflare Quick Tunnels.
+
+## GPU-based Ollama model selection
+
+The launcher chooses based on **currently free NVIDIA VRAM**, not just the card's advertised memory. Approximate model weights are from the Ollama Qwen3.5 library; runtime memory is also needed for context and activations.
+
+| Free NVIDIA VRAM | Selected model |
+|---:|---|
+| 27 GB or more | `qwen3.5:35b` |
+| 23–26.9 GB | `qwen3.5:27b` |
+| 10–22.9 GB | `qwen3.5:9b` |
+| 6–9.9 GB | `qwen3.5:4b` |
+| 4.5–5.9 GB | `qwen3.5:2b` |
+| Less than 4.5 GB or CPU-only | `qwen3.5:0.8b` |
+
+These thresholds include headroom, but no selection can guarantee that a model fits every Colab runtime. If model download or initialization fails, the launcher tries the 0.8B model. If Ollama still fails, the application starts with AI features marked unavailable. CPU-only inference can be slow. The model library lists Qwen3.5 models as text-and-image capable, with sizes from about 1.2 GB (0.8B) to 22 GB (35B): https://registry.ollama.com/library/qwen3.5
+
+## Optional RDD-YOLO checkpoint
+
+If enabled, the cell clones only the upstream `models/weights` and `rdd_yolo` paths into a separate Colab folder, looks for a real `.pt` checkpoint, and uses the largest suitable checkpoint it finds. It does not copy the upstream app into this repo. If a `.pt` file is not available (for example, if the upstream model is distributed only as ONNX or Git LFS did not fetch the binary), YOLO remains disabled and Ollama image review still works. The upstream repository declares AGPL-3.0; check licence and model terms before redistributing or deploying. Its benchmark metrics are not proof of accuracy on Karachi roads.
+
+YOLO predictions can be saved from Image Lab to the defect review queue only when you provide GPS coordinates and enable the checkbox. Saved detections begin as `Needs review`; they do not automatically affect road-condition scores.
+
+## Database and uploads
+
+- Accepted PostgreSQL URL formats include `postgresql://`, `postgres://` and `postgresql+psycopg://`. Press Enter at the database prompt to use SQLite stored in `/content/sri-data/smartroad.db`. It survives cell reruns in the same live runtime but disappears when that Colab VM is deleted.
+- Enter a PostgreSQL connection URL for persistent database records. A PostgreSQL driver is installed from `backend/requirements.txt`. Use a managed database with TLS and backups. PostgreSQL URL prefixes `postgresql://`, `postgres://` and `postgresql+psycopg://` are accepted.
+- Uploaded citizen road photos are stored in `/content/sri-data/uploads` during the Colab session. They are **not** stored inside PostgreSQL and are lost when the Colab VM is deleted. For persistent photo storage, configure a durable private object-storage integration; do not assume the database URL also stores image files.
+
+## Security and access
+
+The cell asks for a new admin password, generates a temporary JWT signing secret, and rotates the seeded administrator password on each launch. Both the dashboard and API are exposed through public temporary Quick Tunnel URLs. Do not share them or use real government/citizen data in a public test. Photos can only be retrieved by their owner or authorised staff. Quick Tunnel URLs change after a runtime restart.
+
+## Restarting later / another computer
+
+1. Open the same Colab notebook and select a GPU runtime if available.
+2. Run the same cell again.
+3. Enter the same GitHub repository URL and branch.
+4. Re-enter the PostgreSQL URL and a new administrator password.
+5. Open the newly printed dashboard URL.
+
+The GitHub repository stores the application code. An external PostgreSQL database stores database records. The Colab VM stores temporary uploaded files, cached OSM graph data and Ollama model files. Keep the runtime running while using the app.

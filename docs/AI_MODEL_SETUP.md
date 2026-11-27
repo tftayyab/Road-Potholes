@@ -1,0 +1,51 @@
+# AI model setup and training
+
+## Ollama (reports and image descriptions)
+
+Ollama is the local language / vision-language runtime used for the AI copilot and cautious road-photo descriptions. The Colab launcher chooses a Qwen3.5 vision-language tag using currently free NVIDIA VRAM. The model does not calculate the route, road score, sensor confidence or maintenance triage score; those are calculated by the backend.
+
+Local setup example:
+
+```bash
+ollama serve
+ollama pull qwen3.5:4b
+```
+
+Then set `OLLAMA_BASE_URL` and `OLLAMA_MODEL` in `backend/.env`.
+
+## Reuse an existing road-damage model
+
+The YOLO detector is a separate computer-vision component. No pretrained weights or labelled Karachi dataset are bundled in this repository. The Colab launcher optionally downloads checkpoints from the public [RDD-YOLO repository](https://github.com/ethical0101/RDD-YOLO) into a separate folder. It uses the checkpoint as an inference dependency; it does not copy that project's application source. RDD-YOLO declares AGPL-3.0, so review its terms before modifying/redistributing code, checkpoints or derivative work. Its published benchmarks are for its own held-out data and must not be represented as Karachi accuracy.
+
+If you do not use an existing checkpoint, you can train a specialist model. Obtain a dataset whose images and YOLO-format labels you are authorised to use, and prepare a dataset YAML containing `train`, `val`, and `names` entries. Use classes that reflect the defects you want to identify.
+
+Install optional dependencies:
+
+```bash
+python -m pip install -r backend/requirements-vision.txt
+```
+
+Example training command from the repository root:
+
+```bash
+python scripts/train_yolo.py --data path/to/road-damage.yaml --base-model yolo11n.pt --epochs 100 --imgsz 640 --batch -1 --output models/road_damage.pt
+```
+
+The script stores the best checkpoint as `models/road_damage.pt` and validation metrics beside it as `models/road_damage.metrics.json`. Training downloads the selected base weights if they are not already available. The validation split is not an independent test set; evaluate on a separate held-out set before reporting accuracy.
+
+Configure the backend to use the resulting file:
+
+```env
+YOLO_MODEL_PATH=../models/road_damage.pt
+```
+
+If you use a checkpoint that imports custom Python modules from the upstream RDD-YOLO repository, also set `RDD_YOLO_ROOT` to that repository checkout, for example `RDD_YOLO_ROOT=../RDD-YOLO`. The Colab launcher sets this automatically when it downloads the upstream detector.
+
+For Docker, the supplied Compose file mounts the root `models/` folder read-only at `/app/models` and sets `YOLO_MODEL_PATH=/app/models/road_damage.pt`. For Colab, the launcher fetches an upstream checkpoint into a separate temporary folder and sets `YOLO_MODEL_PATH` and `RDD_YOLO_ROOT` automatically. A locally trained model can also be made available by placing it in the project `models/` directory before pushing the repository.
+
+## Model safety and limitations
+
+- Qwen image review is descriptive triage, not object detection and not an engineering verdict.
+- YOLO bounding boxes and class confidence are model outputs, not verified defect truth.
+- Evaluate class definitions, precision/recall, false positives at manholes and speed breakers, GPS linkage, day/night images, rain, dust, camera angle, and different Karachi road materials.
+- Do not train on synthetic demonstration records and then describe the result as accurate on real roads.

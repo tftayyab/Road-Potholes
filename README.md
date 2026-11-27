@@ -1,0 +1,206 @@
+# RoadIntel — Smart Road Intelligence System (Karachi)
+
+A free-first, extensible prototype for road-condition monitoring, motorcycle survey telemetry, inspection planning, defect review and maintenance records. The interface is map-led and designed for university demonstration and later field integration.
+
+> **Data honesty:** the bundled Karachi node/road graph, seeded condition records, defects, devices, sample citizen report and sample repair are synthetic demonstration records. They are not verified Karachi municipal observations. The app labels synthetic records. Real OpenStreetMap geometry can be imported separately, but OSM geometry does not provide road-condition scores.
+
+## What is included
+
+- **React + Vite dashboard:** responsive navigation, KPI cards, interactive Leaflet map, layer toggles, road detail drawer, road register, defect management, motorcycle fleet, citizen portal, repair history, Ignore System, survey-coverage dashboard, transparent maintenance outlook, analytics/CSV export, root-cause evidence register, image lab, Ollama copilot and settings.
+- **FastAPI backend:** authentication, role checks, input validation, database persistence, REST API, telemetry ingestion, CSV reporting, private citizen-photo uploads, an administrative audit trail, local model integration and optional computer-vision inference.
+- **Database:** SQLite by default; PostgreSQL supported through `DATABASE_URL` (PostGIS-compatible PostgreSQL can be used if desired). Tables are created on startup. Imported OSM graph snapshots are also stored in the database, so a persistent PostgreSQL database can restore the network after a Colab runtime restart.
+- **Routing:** NetworkX graph algorithms, teaching expansion traces, multi-stop inspection planning and optional OpenStreetMap road graph import through OSMnx.
+- **Ollama:** grounded text reports plus optional vision-language road-photo review using a vision-capable model such as `qwen3.5:4b`.
+- **Optional YOLO adapter:** accepts a compatible trained road-damage model. No model weights are bundled in this ZIP. The Colab launcher can optionally fetch a pretrained checkpoint from the external [RDD-YOLO GitHub project](https://github.com/ethical0101/RDD-YOLO), install its inference dependency, and configure the adapter. AI detections can be overlaid on the uploaded image and optionally saved as **Needs review** defect records when explicit GPS coordinates are supplied; they are never auto-verified.
+
+## Quick start — Windows 10/11
+
+Requirements: Python 3.10+, Node.js 20+, Git. An NVIDIA GPU is optional.
+
+1. Extract the ZIP and open a terminal in the project folder.
+2. Start the backend:
+
+```powershell
+cd backend
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
+uvicorn app.main:app --reload --env-file .env --host 127.0.0.1 --port 8000
+```
+
+3. Open a second terminal and start the frontend:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+4. Open `http://localhost:5173`. API documentation is at `http://localhost:8000/docs`. The login form starts with a blank password field. Use the local demo password shown in the login card, or the password you entered in the Colab launcher.
+
+The backend runs with SQLite by default. `smartroad.db` is created in the `backend` folder when Uvicorn is started from that folder.
+
+### Demo login
+
+- Email: `admin@smartroad.local`
+- Password: `RoadIntel@123`
+
+Change the password before exposing the app to the internet. Set `JWT_SECRET` to a long random secret. The Colab launcher asks you for a new admin password and rotates it on each launch.
+
+## Google Colab — one cell
+
+See [`README_COLAB.md`](README_COLAB.md) or copy all of [`colab_launcher.py`](colab_launcher.py) into one Google Colab cell. The cell asks for a public GitHub repository URL, an optional online PostgreSQL URL, and a strong admin password. It checks the current GPU and VRAM, chooses a Qwen3.5 vision-language model, then launches Ollama and FastAPI, builds the Vite production frontend, serves the static frontend, and creates temporary Cloudflare tunnels.
+
+Colab is temporary compute, not production hosting. If you use SQLite, data is lost when the runtime is deleted. Use a managed PostgreSQL URL for database persistence. Uploaded images and local model files are not automatically copied to the remote database.
+
+## Optional data and AI integrations
+
+### 1. Real Karachi driving network (OpenStreetMap)
+
+In the signed-in application, open **System Settings → Import Karachi roads**. The backend needs OSMnx and access to the public Overpass service:
+
+```bash
+cd backend
+pip install -r requirements-geospatial.txt
+```
+
+The import may take several minutes and depends on third-party Overpass service availability. To avoid downloading the entire metropolitan polygon into free Colab memory, it retrieves a connected 12 km network-distance extract around Saddar and caps it at 2,500 nodes. This is a real central-Karachi street extract, not full Karachi coverage. The graph is cached in `backend/data/karachi_osm_network.json` and an active snapshot is persisted in the configured database. New OSM road edges are stored with status **Insufficient data**, zero survey observations and zero confidence until real survey data is added. The original synthetic sample records are retained and identified as simulated.
+
+OpenStreetMap data is available under the ODbL. Attribute OpenStreetMap contributors. The standard public tile service has a usage policy and is not an unrestricted production CDN. Review the [OSM tile usage policy](https://operations.osmfoundation.org/policies/tiles/) before public or high-volume use.
+
+### 2. Ollama language and image review
+
+Install Ollama, start `ollama serve`, then pull a vision-capable model:
+
+```bash
+ollama pull qwen3.5:4b
+```
+
+Set these backend environment variables before starting FastAPI:
+
+```env
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=qwen3.5:4b
+```
+
+The AI copilot writes reports only from metrics supplied by the backend. The Image Lab can send a road photograph to the vision-capable Ollama model for a cautious descriptive review. This is not a calibrated road-damage detector and does not create bounding boxes.
+
+### 3. Optional object-detection model
+
+A YOLO-style model is separate from the language model. The Colab cell offers to fetch an external pretrained checkpoint from [RDD-YOLO](https://github.com/ethical0101/RDD-YOLO) and points `YOLO_MODEL_PATH` at it. It does not copy that repository's application source into this project. Review its AGPL-3.0 licence and any model/dataset terms before modifying or redistributing it. Model metrics reported upstream are from its own test datasets, not a Karachi validation study.
+
+For local setup, install the optional dependencies:
+
+```bash
+cd backend
+pip install -r requirements-vision.txt
+```
+
+Place an authorised, compatible road-damage model at `models/road_damage.pt` or set `YOLO_MODEL_PATH` to its location. YOLO detections can optionally be saved to the review queue only when GPS coordinates are supplied; they remain unverified and do not change condition scores until staff review. A training script is included at `scripts/train_yolo.py`; see [`docs/AI_MODEL_SETUP.md`](docs/AI_MODEL_SETUP.md) for a dataset-YAML example and training command. The output must be validated on representative Karachi images before operational use. No trained `.pt` model or labelled Karachi dataset is bundled.
+
+### 4. Optional PostgreSQL
+
+Set `DATABASE_URL` before launching the backend. Example:
+
+```env
+DATABASE_URL=postgresql://user:password@host:5432/database?sslmode=require
+```
+
+The backend normalizes PostgreSQL URLs to the Psycopg 3 SQLAlchemy driver. Keep connection strings private. Schema creation is automatic for a clean database; use managed backups and a migration tool before a production deployment.
+
+## Five university concepts — code locations
+
+Search the backend for these exact comments. The frontend contains a concept explainer and route visualizer.
+
+1. `=== UNIVERSITY CONCEPT 1: A* SEARCH ===` — `backend/app/graph.py`
+   - `f(n) = g(n) + h(n)`; current path objective is road distance.
+2. `=== UNIVERSITY CONCEPT 2: UNIFORM COST SEARCH (UCS) ===` — `backend/app/graph.py`
+   - Expands the lowest accumulated edge cost. The starter cost is a transparent distance × risk proxy, **not PKR**.
+3. `=== UNIVERSITY CONCEPT 3: BREADTH-FIRST SEARCH (BFS) ===` — `backend/app/graph.py`
+   - Explores connected junctions by depth and minimizes number of hops.
+4. `=== UNIVERSITY CONCEPT 4: GREEDY BEST-FIRST SEARCH ===` — `backend/app/graph.py`
+   - Prioritizes heuristic distance to goal; it is not guaranteed optimal.
+5. `=== UNIVERSITY CONCEPT 5: STATE-SPACE REPRESENTATION ===` — `backend/app/graph.py`
+   - Nodes are junction states; edges are road actions carrying distance, risk, condition and cost.
+
+For model training setup, see [`docs/AI_MODEL_SETUP.md`](docs/AI_MODEL_SETUP.md). For the university explanation and a step-by-step demo plan, see [`docs/UNIVERSITY_DEMO.md`](docs/UNIVERSITY_DEMO.md). Operating limits and roles are documented in [`docs/OPERATIONS_AND_LIMITS.md`](docs/OPERATIONS_AND_LIMITS.md).
+
+`POST /api/route/inspection-plan` orders selected inspection targets by priority and connects each leg with A*. It is a heuristic multi-stop plan, not a globally optimal travelling-salesperson solution.
+
+## Main API routes
+
+| Route | Purpose |
+|---|---|
+| `GET /api/health` | API, database and graph status |
+| `POST /api/auth/login` | Login and bearer token |
+| `GET /api/summary` | Dashboard metrics |
+| `GET /api/map-data` | Network nodes, road edges and defect markers |
+| `GET /api/roads`, `GET /api/roads/{id}` | Road register and detail |
+| `POST /api/route` | A*, UCS, BFS or Greedy search |
+| `POST /api/route/inspection-plan` | Priority-ordered multi-stop A* legs |
+| `POST /api/network/import-osm` | Optional OSMnx network import (admin/official) |
+| `GET/POST/PATCH /api/defects` | Defect register and verification |
+| `POST /api/sensors/ingest` | Real or simulated device reading |
+| `POST /api/sensors/simulate?count=30` | Generate demonstration readings |
+| `GET/POST/PATCH /api/citizen/reports` | Citizen reporting workflow |
+| `GET/POST /api/repairs` | Repair verification records |
+| `GET/POST/DELETE /api/ignore-rules` | Location-specific exclusions |
+| `GET/POST /api/devices` | Device registry |
+| `GET /api/analytics` | Charts and triage queue |
+| `GET /api/survey/coverage` | Survey completeness and stale segments |
+| `GET /api/maintenance/outlook` | Transparent heuristic inspection windows, not ML predictions |
+| `GET /api/reports/export?kind=roads` | CSV export (roads, defects, observations, citizen, repairs) |
+| `GET /api/audit-logs` | Super-admin audit trail (latest 500 events maximum) |
+| `GET /api/root-cause` | Evidence availability and missing datasets |
+| `GET/POST /api/llm/*` | Ollama status, grounded report and visual review |
+| `GET/POST /api/vision/*` | Optional trained YOLO inference |
+
+Interactive API docs: `/docs`.
+
+## Scoring, sensor and root-cause safeguards
+
+- A single accelerometer impact is stored as a **vibration anomaly**, not automatically labelled as a pothole. Speed breakers, crossings, rough patches and manholes can create similar signals.
+- Confidence incorporates GPS accuracy, signal quality, calibration and repeated observations. The current formula is a starter heuristic and needs field calibration.
+- A road with fewer than two observations is **Insufficient data**. OSM street geometry alone never implies road quality.
+- Condition changes from simulated readings are demonstration-only. The default seed contains synthetic road scores; treat them as sample values.
+- Location ignore rules are category-specific, radius-based and expire when configured. They do not delete raw sensor readings; matching vibration anomalies do not lower the road-condition score until reviewed.
+- The maintenance outlook is a transparent rule-based triage score, not a trained prediction or remaining-life estimate. Survey coverage requires at least two observations and a condition band. Root-cause cards intentionally report missing rainfall, traffic, pipeline, drainage and permit sources rather than inventing causal conclusions.
+- Citizen submissions are separate from verified defects. Citizens can read only their own submissions; analysts cannot read the private citizen queue or export it. Uploaded photos can be read only by the owner or authorised inspection staff. In Colab, photo files live on the temporary VM unless a durable object-storage service is configured.
+
+## Automated tests
+
+```bash
+cd backend
+pip install pytest httpx
+PYTHONPATH=. pytest -q
+```
+
+The tests cover the four search methods, graph state and OSM snapshot restoration, password hashing, signal classification, authentication, role permissions, private citizen reports and photos, audit logs, protected writes, sensor ingestion, ignore-rule scoring and CSV export.
+
+## Docker option
+
+An optional Compose stack is included. Copy `.env.docker.example` to `.env`, change all passwords/secrets, then run:
+
+```bash
+docker compose up --build
+```
+
+Open `http://localhost:8080`. To load the model after the stack is up:
+
+```bash
+docker compose exec ollama ollama pull qwen3.5:4b
+```
+
+## Existing open-source projects reviewed
+
+The design uses established packages and patterns instead of claiming that these functions were invented from scratch:
+
+- [RDD-YOLO](https://github.com/ethical0101/RDD-YOLO) — current GitHub project with FastAPI, React, OSM/Leaflet, computer vision, image/video/live-camera detection and a reproducible training pipeline. GitHub marks it **AGPL-3.0**. This ZIP does not copy its source or weights; check its licence obligations before integrating it.
+- [Road Damage Detection Platform](https://github.com/thanhmaitran/road-damage-detection-platform) — modular FastAPI, React/TypeScript, RDD2022 training and evaluation structure. Its README states dataset download, training and evaluation must be run locally and does not claim unverified metrics.
+- [OSMnx](https://github.com/gboeing/osmnx) — MIT-licensed street-network download, analysis and routing integration.
+- [NetworkX](https://github.com/networkx/networkx) — graph data structures and shortest-path algorithms used in the required search lab.
+
+## Production work still required
+
+This is an extensive working prototype, not a certified municipal system. Before real city use: obtain approvals and real labelled Karachi data; calibrate motorcycle sensors; validate road scores with engineers; add PostGIS geometry and migrations; implement robust background ingestion and monitoring; secure file storage; rate-limit public forms; configure HTTPS and strong role permissions; conduct penetration tests; evaluate computer-vision models on Karachi conditions; and confirm third-party data licences and service policies.
