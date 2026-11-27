@@ -1,5 +1,5 @@
 from __future__ import annotations
-import csv, io, math, os, random, re, secrets, tempfile
+import csv, io, json, math, os, random, re, secrets, tempfile
 from functools import lru_cache
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
@@ -22,11 +22,12 @@ from sqlalchemy import func, inspect, text
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 from .db import Base, engine, get_db, SessionLocal
-from .models import User, RoadSegment, Defect, SensorObservation, CitizenReport, Repair, IgnoreRule, Device, AuditLog, NetworkSnapshot
+from .models import User, RoadSegment, Defect, SensorObservation, SensorWindowEvent, CitizenReport, Repair, IgnoreRule, Device, AuditLog, NetworkSnapshot
 from .security import hash_password, verify_password, create_token, current_user, optional_current_user, require_roles
 from .graph import G, ALGORITHMS, calculate_route, graph_payload, import_osm_karachi, load_graph_cache, load_graph_payload
 from .scoring import condition_band, observation_confidence, classify_vibration, update_condition
 from .seed import seed_database
+from .vibration_ml import predict_window
 
 def ensure_schema_extensions():
     """Small forward-only migration for databases created by early prototype versions."""
@@ -96,6 +97,14 @@ class DefectUpdate(BaseModel):
     confidence: Optional[float] = Field(default=None, ge=0, le=1)
     verified_by: Optional[str] = None
     description: Optional[str] = None
+
+class VibrationWindowIn(BaseModel):
+    samples: list[dict] = Field(min_length=20, max_length=2000)
+    device_id: str = Field(default="window-test", min_length=2, max_length=100)
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180)
+    speed_kmh: float = Field(default=0, ge=0, le=250)
+    simulated: bool = False
 
 class SensorIn(BaseModel):
     device_id: str = Field(min_length=2, max_length=100)
@@ -553,6 +562,57 @@ def sensor_observations(limit: int = Query(50, ge=1, le=500), db: Session = Depe
              "confidence": o.confidence, "simulated": o.simulated, "observed_at": dt_iso(o.observed_at)} for o in rows]
 
 
+# ---------- Window-based vibration classifier ----------
+@app.post("/api/sensors/classify-window")
+def classify_vibration_window(payload: VibrationWindowIn, db: Session = Depends(get_db),
+                              user: User = Depends(require_roles("super_admin", "official", "inspector", "analyst"))):
+    if (payload.latitude is None) != (payload.longitude is None):
+        raise HTTPException(422, "Provide both latitude and longitude, or leave both empty.")
+    try:
+        result = predict_window(payload.samples)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+    # Persist the model output and its provenance. A vibration event is not
+    # automatically converted into a pothole or an official defect record.
+    event = SensorWindowEvent(
+        device_id=payload.device_id, latitude=payload.latitude, longitude=payload.longitude,
+        speed_kmh=payload.speed_kmh, classification=result["classification"],
+        confidence=result.get("confidence"), mode=result["mode"],
+        features=result.get("features", {}), probabilities=result.get("probabilities"),
+        simulated=payload.simulated, requires_review=True
+    )
+    db.add(event)
+    db.flush()
+    write_audit(db, user, "sensor.window_classified", "sensor_window_event", event.id,
+                {"device_id": payload.device_id, "classification": event.classification,
+                 "mode": event.mode, "simulated": payload.simulated})
+    db.commit()
+    db.refresh(event)
+    result.update({
+        "event_id": event.id, "saved": True,
+        "gps": {"latitude": payload.latitude, "longitude": payload.longitude},
+        "speed_kmh": payload.speed_kmh, "device_id": payload.device_id,
+        "simulated": payload.simulated, "requires_review": True,
+        "created_at": dt_iso(event.created_at)
+    })
+    return result
+
+
+@app.get("/api/sensors/window-events")
+def sensor_window_events(limit: int = Query(50, ge=1, le=500), db: Session = Depends(get_db),
+                         user: User = Depends(require_roles("super_admin", "official", "inspector", "analyst"))):
+    rows = db.query(SensorWindowEvent).order_by(SensorWindowEvent.created_at.desc()).limit(limit).all()
+    return [{
+        "id": row.id, "device_id": row.device_id,
+        "latitude": row.latitude, "longitude": row.longitude, "speed_kmh": row.speed_kmh,
+        "classification": row.classification, "confidence": row.confidence,
+        "mode": row.mode, "features": row.features, "probabilities": row.probabilities,
+        "simulated": row.simulated, "requires_review": row.requires_review,
+        "created_at": dt_iso(row.created_at)
+    } for row in rows]
+
+
 # ---------- Secure citizen photo storage ----------
 @app.post("/api/citizen/photos/upload")
 def upload_citizen_photo(file: UploadFile = File(...), user: User = Depends(current_user)):
@@ -807,7 +867,7 @@ def analytics(db: Session = Depends(get_db)):
 
 
 @app.get("/api/reports/export")
-def export_report(kind: str = Query(default="roads", pattern="^(roads|defects|observations|citizen|repairs)$"), db: Session = Depends(get_db), user: User = Depends(current_user)):
+def export_report(kind: str = Query(default="roads", pattern="^(roads|defects|observations|vibration_windows|citizen|repairs)$"), db: Session = Depends(get_db), user: User = Depends(current_user)):
     if kind == "citizen" and user.role not in {"super_admin", "official", "inspector"}:
         raise HTTPException(403, "Only authorised review staff can export citizen submissions")
     output = io.StringIO(); writer = csv.writer(output)
@@ -820,6 +880,10 @@ def export_report(kind: str = Query(default="roads", pattern="^(roads|defects|ob
     elif kind == "observations":
         writer.writerow(["id","device_id","road_id","latitude","longitude","ax","ay","az","speed_kmh","event_strength","classification","confidence","simulated"])
         for o in db.query(SensorObservation).all(): writer.writerow([o.id,o.device_id,o.road_id,o.latitude,o.longitude,o.ax,o.ay,o.az,o.speed_kmh,o.event_strength,o.classification,o.confidence,o.simulated])
+    elif kind == "vibration_windows":
+        writer.writerow(["id","device_id","classification","confidence","mode","latitude","longitude","speed_kmh","simulated","requires_review","created_at","features","probabilities"])
+        for event in db.query(SensorWindowEvent).all():
+            writer.writerow([event.id,event.device_id,event.classification,event.confidence,event.mode,event.latitude,event.longitude,event.speed_kmh,event.simulated,event.requires_review,dt_iso(event.created_at),json.dumps(event.features or {}),json.dumps(event.probabilities or {})])
     elif kind == "citizen":
         writer.writerow(["id","defect_type","description","latitude","longitude","status","created_at","simulated"])
         for r in db.query(CitizenReport).all(): writer.writerow([r.id,r.defect_type,r.description,r.latitude,r.longitude,r.status,dt_iso(r.created_at),r.is_simulated])
@@ -839,7 +903,7 @@ def root_cause(db: Session = Depends(get_db)):
                 {"factor": "Rainfall / water accumulation", "evidence": "No historical rainfall series is connected in this starter.", "confidence": "not assessed"},
                 {"factor": "Utility excavation / pipeline work", "evidence": "No verified Karachi utility or permit layer is connected.", "confidence": "not assessed"},
                 {"factor": "Traffic loading", "evidence": "No measured traffic counts are connected.", "confidence": "not assessed"},
-                {"factor": "Repeated vibration events", "evidence": f"{db.query(SensorObservation).count()} sensor records in database; simulated and real records are separately labelled.", "confidence": "signal evidence only; not causal proof"},
+                {"factor": "Repeated vibration events", "evidence": f"{db.query(SensorObservation).count()} single-sample records and {db.query(SensorWindowEvent).count()} classified windows; simulated and real records are separately labelled.", "confidence": "signal evidence only; not causal proof"},
                 {"factor": "Previous repairs", "evidence": f"{db.query(Repair).count()} repair history records; some may be synthetic demo rows.", "confidence": "depends on record provenance"}
             ],
             "warning": "Correlation is not causation. This module intentionally does not infer that a pipeline, rain event or contractor caused a defect without verified supporting data."}

@@ -4,7 +4,7 @@
 2. In Google Colab, select **Runtime → Change runtime type → GPU** when one is available.
 3. Copy the entire `colab_launcher.py` file into a single Colab code cell and run it.
 4. Enter the GitHub repository URL and optional branch name. The cell asks whether to fetch a pretrained road-damage checkpoint from the public RDD-YOLO GitHub repository (you can answer `n` to skip it). Then enter an optional GitHub token, optional online PostgreSQL URL and a strong administrator password. The token, database URL and password are requested with hidden input.
-5. The cell clones/pulls your app, checks free GPU VRAM, selects a vision-capable Qwen3.5 model, installs Ollama, and optionally downloads an RDD-YOLO checkpoint plus its inference dependency. It starts FastAPI, builds the optimized Vite frontend, serves static production files, and creates temporary Cloudflare Quick Tunnels.
+5. The cell clones/pulls your app, checks free GPU VRAM, selects a vision-capable Qwen3.5 model, installs Ollama, and optionally downloads an RDD-YOLO checkpoint plus its inference dependency. It verifies Node.js 20+ and npm before dependency installation, starts FastAPI, builds the optimized Vite frontend, verifies that `frontend/dist/index.html` exists, serves only a successful production build, and creates temporary Cloudflare Quick Tunnels. A frontend build failure now stops the dashboard launch with the Vite error visible instead of publishing a broken page.
 
 ## GPU-based Ollama model selection
 

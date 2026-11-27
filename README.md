@@ -6,8 +6,8 @@ A free-first, extensible prototype for road-condition monitoring, motorcycle sur
 
 ## What is included
 
-- **React + Vite dashboard:** responsive navigation, KPI cards, interactive Leaflet map, layer toggles, road detail drawer, road register, defect management, motorcycle fleet, citizen portal, repair history, Ignore System, survey-coverage dashboard, transparent maintenance outlook, analytics/CSV export, root-cause evidence register, image lab, Ollama copilot and settings.
-- **FastAPI backend:** authentication, role checks, input validation, database persistence, REST API, telemetry ingestion, CSV reporting, private citizen-photo uploads, an administrative audit trail, local model integration and optional computer-vision inference.
+- **React + Vite dashboard:** responsive navigation, KPI cards, interactive Leaflet map, layer toggles, road detail drawer, road register, defect management, motorcycle fleet, saved vibration-window event history, citizen portal, repair history, Ignore System, survey-coverage dashboard, transparent maintenance outlook, analytics/CSV export, root-cause evidence register, image lab, Ollama copilot and settings.
+- **FastAPI backend:** authentication, role checks, input validation, database persistence, REST API, telemetry ingestion, window-based vibration classification with stored GPS-linked event records, CSV reporting, private citizen-photo uploads, an administrative audit trail, local model integration and optional computer-vision inference.
 - **Database:** SQLite by default; PostgreSQL supported through `DATABASE_URL` (PostGIS-compatible PostgreSQL can be used if desired). Tables are created on startup. Imported OSM graph snapshots are also stored in the database, so a persistent PostgreSQL database can restore the network after a Colab runtime restart.
 - **Routing:** NetworkX graph algorithms, teaching expansion traces, multi-stop inspection planning and optional OpenStreetMap road graph import through OSMnx.
 - **Ollama:** grounded text reports plus optional vision-language road-photo review using a vision-capable model such as `qwen3.5:4b`.
@@ -37,7 +37,7 @@ npm install
 npm run dev
 ```
 
-4. Open `http://localhost:5173`. API documentation is at `http://localhost:8000/docs`. The login form starts with a blank password field. Use the local demo password shown in the login card, or the password you entered in the Colab launcher.
+4. Open `http://localhost:5173`. API documentation is at `http://localhost:8000/docs`. The login form starts with a blank password field. Use the local demo password shown in the login card for a local run. In Google Colab, use the password entered in the launcher; it replaces the local default on each launch.
 
 The backend runs with SQLite by default. `smartroad.db` is created in the `backend` folder when Uvicorn is started from that folder.
 
@@ -86,7 +86,11 @@ OLLAMA_MODEL=qwen3.5:4b
 
 The AI copilot writes reports only from metrics supplied by the backend. The Image Lab can send a road photograph to the vision-capable Ollama model for a cautious descriptive review. This is not a calibrated road-damage detector and does not create bounding boxes.
 
-### 3. Optional object-detection model
+### 3. Vibration-window classifier
+
+The Motorcycle Fleet page can submit a multi-sample accelerometer window to `POST /api/sensors/classify-window`. Its output, GPS coordinates, model mode, extracted features and provenance are stored in `sensor_window_events`, listed by `GET /api/sensors/window-events`, and exportable as `vibration_windows` CSV. The sample test button sends simulated data. Without `backend/vibration_model.joblib`, the result is only a non-trained impact heuristic and must not be described as a pothole prediction. See [`docs/VIBRATION_AI.md`](docs/VIBRATION_AI.md) for data format and training instructions.
+
+### 4. Optional object-detection model
 
 A YOLO-style model is separate from the language model. The Colab cell offers to fetch an external pretrained checkpoint from [RDD-YOLO](https://github.com/ethical0101/RDD-YOLO) and points `YOLO_MODEL_PATH` at it. It does not copy that repository's application source into this project. Review its AGPL-3.0 licence and any model/dataset terms before modifying or redistributing it. Model metrics reported upstream are from its own test datasets, not a Karachi validation study.
 
@@ -204,3 +208,6 @@ The design uses established packages and patterns instead of claiming that these
 ## Production work still required
 
 This is an extensive working prototype, not a certified municipal system. Before real city use: obtain approvals and real labelled Karachi data; calibrate motorcycle sensors; validate road scores with engineers; add PostGIS geometry and migrations; implement robust background ingestion and monitoring; secure file storage; rate-limit public forms; configure HTTPS and strong role permissions; conduct penetration tests; evaluate computer-vision models on Karachi conditions; and confirm third-party data licences and service policies.
+
+## Window-based Vibration AI
+A new window-analysis endpoint and Random Forest training pipeline are included. See `docs/VIBRATION_AI.md` for the API, CSV format, training command, and important validation limitations. The system does **not** ship a trained Karachi pothole vibration classifier; until a model is trained, the API returns a clearly marked heuristic event flag rather than pretending to identify potholes.

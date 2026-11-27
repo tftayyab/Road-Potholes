@@ -188,16 +188,34 @@ except Exception as exc:
     print("WARNING: Ollama setup was not completed:", exc)
     print("The dashboard and backend will still start. AI features will show as unavailable.")
 
-# Colab normally includes Node.js. Install it only when absent / too old.
-node_ok = False
-try:
-    node_version = subprocess.check_output(["node", "--version"], text=True).strip()
-    major = int(re.search(r"v(\d+)", node_version).group(1))
-    node_ok = major >= 20
-except Exception:
-    pass
+# Colab normally includes Node.js. This block is safe to run by itself too:
+# initialise the flag before the try/except so NameError cannot occur.
+def get_node_major_version():
+    node_executable = shutil.which("node")
+    if not node_executable:
+        return None
+    try:
+        version_text = subprocess.check_output([node_executable, "--version"], text=True, stderr=subprocess.STDOUT).strip()
+        match = re.fullmatch(r"v?(\d+)\.\d+\.\d+", version_text)
+        return int(match.group(1)) if match else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+node_major = get_node_major_version()
+node_ok = node_major is not None and node_major >= 20
 if not node_ok:
-    subprocess.run(["bash", "-lc", "curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs"], check=True)
+    print("Node.js 20+ is missing or too old. Installing Node.js 22...")
+    subprocess.run(["bash", "-lc",
+                    "set -euo pipefail; curl -fsSL https://deb.nodesource.com/setup_22.x | bash -; apt-get install -y nodejs"],
+                   check=True)
+    node_major = get_node_major_version()
+    node_ok = node_major is not None and node_major >= 20
+if not node_ok:
+    raise RuntimeError("Node.js 20 or newer is required. Re-run the cell after checking the Colab runtime.")
+if not shutil.which("npm"):
+    raise RuntimeError("Node.js is installed, but npm is missing. Re-run the Node.js installation step.")
+print("Node.js:", subprocess.check_output(["node", "--version"], text=True).strip(),
+      "| npm:", subprocess.check_output(["npm", "--version"], text=True).strip())
 
 # Runtime environment (secrets are never printed).
 env = os.environ.copy()
@@ -222,6 +240,9 @@ env["CORS_ORIGINS"] = "*"
 env["PYTHONUNBUFFERED"] = "1"
 
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "backend/requirements.txt"], cwd=WORKDIR, check=True)
+subprocess.run([sys.executable, "-m", "compileall", "-q", "backend/app", "backend/train_vibration_model.py"],
+               cwd=WORKDIR, check=True)
+print("Backend Python files compiled successfully.")
 if env["YOLO_MODEL_PATH"]:
     try:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "backend/requirements-vision.txt"], cwd=WORKDIR, check=True)
@@ -234,7 +255,14 @@ try:
     print("OSMnx installed: real Karachi road-network import is available in System Settings.")
 except Exception as exc:
     print("WARNING: OSMnx could not be installed; the demonstration graph still works:", exc)
-subprocess.run(["npm", "install", "--no-audit", "--no-fund"], cwd=WORKDIR / "frontend", check=True)
+FRONTEND_DIR = WORKDIR / "frontend"
+if not (FRONTEND_DIR / "package.json").is_file():
+    raise FileNotFoundError("frontend/package.json is missing. Check that the GitHub repository contains the full project at its root.")
+# Retry transient registry/network problems in Colab; keep output visible for diagnosis.
+subprocess.run(["npm", "install", "--no-audit", "--no-fund", "--fetch-retries=3", "--fetch-timeout=300000"],
+               cwd=FRONTEND_DIR, check=True)
+if not (FRONTEND_DIR / "node_modules" / ".bin" / "vite").exists():
+    raise RuntimeError("Frontend dependencies were not installed correctly: Vite was not found in node_modules/.bin.")
 
 # Start the FastAPI service.
 backend_log = open("/content/sri-backend.log", "w")
@@ -251,6 +279,14 @@ for _ in range(60):
 if not api_ready:
     print(Path("/content/sri-backend.log").read_text(errors="ignore")[-5000:])
     raise RuntimeError("Backend did not start. See /content/sri-backend.log")
+openapi_response = requests.get("http://127.0.0.1:8000/openapi.json", timeout=10)
+openapi_response.raise_for_status()
+openapi_paths = set(openapi_response.json().get("paths", {}))
+required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status"}
+missing_api_paths = required_api_paths - openapi_paths
+if missing_api_paths:
+    raise RuntimeError("Backend is missing required endpoints: " + ", ".join(sorted(missing_api_paths)))
+print("Backend API contract check passed.")
 
 # Install Cloudflare Quick Tunnel to expose the Colab localhost services.
 cloudflared = shutil.which("cloudflared")
@@ -282,7 +318,13 @@ frontend_env = env.copy()
 frontend_env["VITE_API_BASE"] = api_url
 # Build the optimized production frontend after the API tunnel URL is known.
 # Serving static assets avoids exposing Vite's development server/HMR over a public tunnel.
-subprocess.run(["npm", "run", "build"], cwd=WORKDIR / "frontend", env=frontend_env, check=True)
+try:
+    subprocess.run(["npm", "run", "build"], cwd=FRONTEND_DIR, env=frontend_env, check=True)
+except subprocess.CalledProcessError as exc:
+    print("Frontend production build failed. Check the Vite error above; backend remains available at:", api_url)
+    raise RuntimeError("Frontend build failed. The dashboard was not published because serving an incomplete build would hide the error.") from exc
+if not (FRONTEND_DIR / "dist" / "index.html").is_file():
+    raise RuntimeError("Vite exited without creating frontend/dist/index.html. The frontend build is incomplete.")
 frontend_log = open("/content/sri-frontend.log", "w")
 frontend = subprocess.Popen([sys.executable, "-m", "http.server", "5173", "--bind", "0.0.0.0",
                              "--directory", str(WORKDIR / "frontend" / "dist")],
@@ -298,6 +340,18 @@ for _ in range(45):
 if not ui_ready:
     print(Path("/content/sri-frontend.log").read_text(errors="ignore")[-5000:])
     raise RuntimeError("Frontend did not start. See /content/sri-frontend.log")
+# Confirm that the generated JS and CSS assets are reachable, not only index.html.
+served_html = requests.get("http://127.0.0.1:5173", timeout=5).text
+asset_paths = re.findall(r'(?:src|href)="([^"]+\.(?:js|css))"', served_html)
+if not any(asset_path.endswith(".js") for asset_path in asset_paths):
+    raise RuntimeError("Served frontend HTML does not reference a bundled JavaScript file.")
+for asset_path in asset_paths:
+    asset_url = "http://127.0.0.1:5173/" + asset_path.lstrip("/")
+    asset_response = requests.get(asset_url, timeout=10)
+    asset_response.raise_for_status()
+    if not asset_response.content:
+        raise RuntimeError("Frontend asset is empty: " + asset_path)
+print(f"Frontend smoke check passed: index.html and {len(asset_paths)} bundled assets are reachable.")
 ui_tunnel, ui_url = start_tunnel(5173, "/content/sri-ui-tunnel.log")
 
 print("\nPROJECT STARTED")

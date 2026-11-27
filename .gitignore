@@ -12,3 +12,5 @@ backend/uploads/
 models/*.pt
 models/*.onnx
 .DS_Store
+
+backend/vibration_model.joblib

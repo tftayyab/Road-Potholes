@@ -78,6 +78,24 @@ class SensorObservation(Base):
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class SensorWindowEvent(Base):
+    """Persisted output of a multi-sample accelerometer window classifier."""
+    __tablename__ = "sensor_window_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(100), index=True)
+    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    speed_kmh: Mapped[float] = mapped_column(Float, default=0.0)
+    classification: Mapped[str] = mapped_column(String(100), index=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mode: Mapped[str] = mapped_column(String(40), default="heuristic-not-trained")
+    features: Mapped[dict] = mapped_column(JSON, default=dict)
+    probabilities: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    simulated: Mapped[bool] = mapped_column(Boolean, default=False)
+    requires_review: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class CitizenReport(Base):
     __tablename__ = "citizen_reports"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

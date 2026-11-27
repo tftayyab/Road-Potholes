@@ -482,3 +482,89 @@ def test_route_endpoint_rejects_unknown_algorithm_and_location():
             "start": "Unknown street", "goal": "Airport", "algorithm": "astar"
         })
         assert invalid_location.status_code == 400
+
+
+def test_vibration_window_endpoint_validates_samples_and_labels_fallback_honestly():
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={
+            "email": "admin@smartroad.local", "password": "RoadIntel@123"
+        })
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        samples = [
+            {"ax": 0.1, "ay": 0.05, "az": 1.0 + (0.8 if 35 <= i <= 38 else 0.0)}
+            for i in range(80)
+        ]
+        response = client.post("/api/sensors/classify-window", headers=headers, json={
+            "samples": samples, "device_id": "TEST-WINDOW", "latitude": 24.8615,
+            "longitude": 67.0099, "speed_kmh": 30, "simulated": True
+        })
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["mode"] in {"heuristic-not-trained", "trained-model", "model-unavailable"}
+        assert result["gps"] == {"latitude": 24.8615, "longitude": 67.0099}
+        assert result["requires_review"] is True
+        assert result["saved"] is True and isinstance(result["event_id"], int)
+        assert result["simulated"] is True
+        stored = client.get("/api/sensors/window-events", headers=headers)
+        assert stored.status_code == 200, stored.text
+        assert stored.json()[0]["id"] == result["event_id"]
+        assert stored.json()[0]["classification"] == result["classification"]
+        exported = client.get("/api/reports/export?kind=vibration_windows", headers=headers)
+        assert exported.status_code == 200 and "classification" in exported.text
+        incomplete_gps = client.post("/api/sensors/classify-window", headers=headers, json={
+            "samples": samples, "latitude": 24.8615
+        })
+        assert incomplete_gps.status_code == 422
+        if result["mode"] == "heuristic-not-trained":
+            assert "not identify potholes specifically" in result["warning"].lower()
+
+        invalid = [dict(sample) for sample in samples]
+        invalid[7].pop("ay")
+        bad_response = client.post("/api/sensors/classify-window", headers=headers, json={
+            "samples": invalid
+        })
+        assert bad_response.status_code == 422, bad_response.text
+        assert "missing 'ay'" in bad_response.text
+
+
+def test_frontend_api_paths_match_registered_backend_routes():
+    import re
+    from pathlib import Path
+    from app.main import app
+
+    frontend = Path(__file__).resolve().parents[2] / "frontend" / "src.jsx"
+    source = frontend.read_text(encoding="utf-8")
+    registered = {
+        route.path.removeprefix("/api")
+        for route in app.routes
+        if getattr(route, "path", "").startswith("/api")
+    }
+
+    # Inspect normal api('/path') calls and the common refresh() endpoint list.
+    candidates = []
+    for match in re.finditer(r"api\(\s*(['\"])(.*?)\1", source, flags=re.DOTALL):
+        candidates.append(match.group(2))
+    refresh_match = re.search(r"const paths=\[(.*?)\];", source, flags=re.DOTALL)
+    if refresh_match:
+        candidates.extend(re.findall(r"['\"](/[^'\"]+)['\"]", refresh_match.group(1)))
+
+    def route_matches(candidate, route):
+        candidate = candidate.split("?", 1)[0]
+        candidate = re.sub(r"\$\{[^}]+\}", "placeholder", candidate)
+        candidate_parts = candidate.strip("/").split("/")
+        route_parts = route.strip("/").split("/")
+        if len(candidate_parts) != len(route_parts):
+            return False
+        return all(
+            expected.startswith("{") or actual == expected or actual == "placeholder"
+            for actual, expected in zip(candidate_parts, route_parts)
+        )
+
+    missing = []
+    for candidate in sorted(set(candidates)):
+        if not candidate.startswith("/"):
+            continue
+        if not any(route_matches(candidate, route) for route in registered):
+            missing.append(candidate)
+    assert not missing, f"Frontend calls APIs that are not registered by FastAPI: {missing}"
