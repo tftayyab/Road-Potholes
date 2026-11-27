@@ -6,6 +6,8 @@
 4. Enter the GitHub repository URL and optional branch name. The cell asks whether to fetch a pretrained road-damage checkpoint from the public RDD-YOLO GitHub repository (you can answer `n` to skip it). Then enter an optional GitHub token, optional online PostgreSQL URL and a strong administrator password. The token, database URL and password are requested with hidden input.
 5. The cell clones/pulls your app, checks free GPU VRAM, selects a vision-capable Qwen3.5 model, installs Ollama, and optionally downloads an RDD-YOLO checkpoint plus its inference dependency. It verifies Node.js 20+ and npm before dependency installation, starts FastAPI, builds the optimized Vite frontend, verifies that `frontend/dist/index.html` exists, serves only a successful production build, and creates temporary Cloudflare Quick Tunnels. A frontend build failure now stops the dashboard launch with the Vite error visible instead of publishing a broken page.
 
+**Important after updating the project:** replace the old files in your GitHub repository (`https://github.com/tftayyab/Road-Potholes.git`) with the complete contents of the latest project ZIP and push the commit. The Colab cell clones the GitHub repository; it does not automatically read a ZIP left on your computer. Then rerun the updated notebook. The new launcher tries the normal Ollama installer, falls back to the official Linux archive if the installer fails, starts `ollama serve`, downloads a model and tests a real reply. Diagnostics are saved to `/content/ollama-install.log` and `/content/ollama-server.log`.
+
 ## GPU-based Ollama model selection
 
 The launcher chooses based on **currently free NVIDIA VRAM**, not just the card's advertised memory. Approximate model weights are from the Ollama Qwen3.5 library; runtime memory is also needed for context and activations.
@@ -19,7 +21,7 @@ The launcher chooses based on **currently free NVIDIA VRAM**, not just the card'
 | 4.5–5.9 GB | `qwen3.5:2b` |
 | Less than 4.5 GB or CPU-only | `qwen3.5:0.8b` |
 
-These thresholds include headroom, but no selection can guarantee that a model fits every Colab runtime. If model download or initialization fails, the launcher tries the 0.8B model. If Ollama still fails, the application starts with AI features marked unavailable. CPU-only inference can be slow. The model library lists Qwen3.5 models as text-and-image capable, with sizes from about 1.2 GB (0.8B) to 22 GB (35B): https://registry.ollama.com/library/qwen3.5
+These thresholds include headroom, but no selection can guarantee that a model fits every Colab runtime. If model download or initialization fails, the launcher tries the 0.8B model. If Ollama still fails, the application clearly marks Ollama unavailable and the AI Copilot still produces a deterministic facts-only report (not labelled as AI). CPU-only inference can be slow. The model library lists Qwen3.5 models as text-and-image capable, with sizes from about 1.2 GB (0.8B) to 22 GB (35B): https://registry.ollama.com/library/qwen3.5
 
 ## Optional RDD-YOLO checkpoint
 
@@ -46,3 +48,23 @@ The cell asks for a new admin password, generates a temporary JWT signing secret
 5. Open the newly printed dashboard URL.
 
 The GitHub repository stores the application code. An external PostgreSQL database stores database records. The Colab VM stores temporary uploaded files, cached OSM graph data and Ollama model files. Keep the runtime running while using the app.
+
+## New map, weather and utility-map features
+
+- **Full-screen map:** opening Live Road Map hides the app sidebar and top bar. Use the Home icon at the top-right to return to Overview. The map automatically zooms to the currently available network / sample features.
+- **Road line colours:** green = Good (80–100), yellow = Fair (60–79), orange = Poor (35–59), red = Critical (below 35), grey = Insufficient data. A thick bright-green line is a calculated inspection route, not a road-condition class.
+- **Markers:** red circles are reported defects; marker size reflects reported severity, not the physical size of the pothole. Dark dots are road-network junctions used by route algorithms. Click a road, defect marker or utility feature for its details and provenance.
+- **Separate filters:** filter road-condition bands independently from defect review status and defect type. Toggle road lines, defect reports, junctions and utility overlays separately.
+- **Weather:** the app uses the free Open-Meteo API without an API key. It is free for non-commercial use and requires attribution; commercial deployments must review Open-Meteo service terms. It shows current conditions, recent daily averages / rain totals, and a seven-day forecast in detailed reports. Weather is an area-level model/reanalysis product, not a sensor at the exact pothole. Open-Meteo attribution is displayed in the app; its data is CC BY 4.0.
+- **Upload utility maps:** use Workspace → Utility map layers. Upload `.geojson` / `.json` with WGS84 / EPSG:4326 coordinates. For a shapefile, open it in QGIS, reproject / export to EPSG:4326 GeoJSON, and upload it. Water pipelines, gas mains, drainage, sewer, electric and telecom layers have separate colours and visibility controls. A nearby utility is contextual information, not proof of damage cause.
+- **Synthetic pothole evidence:** demo pothole reports use four bundled SVG illustrations with a visible synthetic-data warning. They are not real street photos or citizen submissions. Real private uploads remain separate and access-controlled.
+
+
+### Try the utility-map uploader with sample files
+
+The repository includes two ready-to-upload demonstration GeoJSON files:
+
+- `examples/utility-layers/demo-water-lines.geojson`
+- `examples/utility-layers/demo-gas-pipeline.geojson`
+
+Open Workspace → Utility map layers, enter a layer name, choose Water pipeline or Gas pipeline, upload the matching file, and add it to the map. These route geometries are **synthetic examples**, not real Karachi utility records.

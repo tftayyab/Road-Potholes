@@ -1,0 +1,8 @@
+{
+  "type": "FeatureCollection",
+  "name": "DEMO_WATER_LINES_KARACHI",
+  "features": [
+    {"type":"Feature","properties":{"name":"DEMO water main A","asset_id":"DEMO-W-001","diameter_mm":300,"status":"illustrative","source":"synthetic sample"},"geometry":{"type":"LineString","coordinates":[[67.0300,24.8850],[67.0340,24.8870],[67.0380,24.8890],[67.0420,24.8910]]}},
+    {"type":"Feature","properties":{"name":"DEMO water branch B","asset_id":"DEMO-W-002","diameter_mm":150,"status":"illustrative","source":"synthetic sample"},"geometry":{"type":"LineString","coordinates":[[67.0340,24.8870],[67.0345,24.8910],[67.0355,24.8950]]}}
+  ]
+}

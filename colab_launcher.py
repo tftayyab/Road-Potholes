@@ -152,41 +152,191 @@ if use_upstream_detector:
         print("WARNING: RDD-YOLO could not be downloaded:", exc)
         print("The rest of the application will still run; Ollama vision remains available.")
 
-# Ollama is an optional AI service. The rest of the app still starts if model setup fails.
+# Ollama is essential for report generation. Install it robustly and verify an actual model reply.
+# The upstream installer is attempted first; if that script fails, use Ollama's documented
+# manual Linux archive installation. Logs are kept under /content for diagnosis.
 ollama_process = globals().get("ollama_process")
 ollama_ready = False
-try:
-    if shutil.which("ollama") is None:
-        subprocess.run(["bash", "-lc", "curl -fsSL https://ollama.com/install.sh | sh"], check=True)
-    # Reuse a healthy Ollama server if the notebook cell is being run again.
+ollama_log_path = Path("/content/ollama-install.log")
+ollama_server_log_path = Path("/content/ollama-server.log")
+ollama_log_lines = []
+
+def ollama_log(message):
+    print(message)
+    ollama_log_lines.append(str(message))
+    ollama_log_path.write_text("\n".join(ollama_log_lines) + "\n", encoding="utf-8")
+
+def run_install_command(command, label, timeout=900):
     try:
-        requests.get("http://127.0.0.1:11434/api/tags", timeout=2).raise_for_status()
+        result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        ollama_log(f"[{label}] timed out after {timeout} seconds; continuing to the fallback path.")
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        if output.strip():
+            ollama_log(output[-12000:])
+        return False
+    except OSError as exc:
+        ollama_log(f"[{label}] could not run: {exc}")
+        return False
+    ollama_log(f"[{label}] exit code: {result.returncode}")
+    output = (result.stdout or "").strip()
+    if output:
+        ollama_log(output[-12000:])
+    return result.returncode == 0
+
+def install_ollama():
+    existing_binary = shutil.which("ollama")
+    if existing_binary:
+        existing_check = subprocess.run([existing_binary, "--version"], text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, check=False)
+        if existing_check.returncode == 0:
+            ollama_log("Ollama binary already exists: " + existing_binary + " | " + (existing_check.stdout or "").strip())
+            return
+        ollama_log("An existing Ollama executable failed its version check; replacing it with the official package.")
+        try:
+            Path(existing_binary).unlink()
+        except OSError as exc:
+            ollama_log("Could not remove the broken executable; manual installation may overwrite it: " + str(exc))
+    # zstd is required by the official .tar.zst manual-install fallback.
+    run_install_command(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq curl zstd"],
+                        "Install curl and zstd", timeout=900)
+    installer_path = Path("/content/ollama-install.sh")
+    downloaded = run_install_command(["bash", "-lc", f"curl -fL --retry 4 --retry-delay 2 https://ollama.com/install.sh -o {installer_path}"],
+                                     "Download official installer", timeout=180)
+    if downloaded and installer_path.exists():
+        if run_install_command(["bash", str(installer_path)], "Run official installer", timeout=1200) and shutil.which("ollama"):
+            ollama_log("Official Ollama installer completed successfully.")
+            return
+        ollama_log("Official installer failed or did not place the Ollama binary; trying the official manual package.")
+    archive_path = Path("/content/ollama-linux-amd64.tar.zst")
+    downloaded_package = run_install_command(["bash", "-lc", f"curl -fL --retry 4 --retry-delay 2 https://ollama.com/download/ollama-linux-amd64.tar.zst -o {archive_path}"],
+                               "Download official Linux .tar.zst package", timeout=1200)
+    extracted = False
+    if downloaded_package:
+        extracted = run_install_command(["bash", "-lc", f"tar --zstd -xf {archive_path} -C /usr"],
+                                        "Extract official Linux .tar.zst package", timeout=900)
+        if not extracted:
+            # Some Colab tar builds do not have zstd support enabled. The zstd CLI
+            # fallback performs the decompression and sends the stream to tar.
+            extracted = run_install_command(["bash", "-lc", f"zstd -d -c {archive_path} | tar -xf - -C /usr"],
+                                            "Extract with zstd command fallback", timeout=900)
+    if not extracted:
+        # The current installer script also supports the .tgz archive on systems
+        # where the zstd package is unavailable or the .tar.zst asset cannot be fetched.
+        tgz_path = Path("/content/ollama-linux-amd64.tgz")
+        downloaded_tgz = run_install_command(["bash", "-lc", f"curl -fL --retry 4 --retry-delay 2 https://ollama.com/download/ollama-linux-amd64.tgz -o {tgz_path}"],
+                                             "Download official Linux .tgz fallback", timeout=1200)
+        if downloaded_tgz:
+            extracted = run_install_command(["bash", "-lc", f"tar -xzf {tgz_path} -C /usr"],
+                                            "Extract official Linux .tgz package", timeout=900)
+    if not extracted:
+        raise RuntimeError("Could not download or extract Ollama's official Linux package; see /content/ollama-install.log")
+    binary = shutil.which("ollama") or next((str(p) for p in (Path("/usr/bin/ollama"), Path("/usr/local/bin/ollama")) if p.exists()), None)
+    if not binary:
+        raise RuntimeError("Ollama was extracted, but the executable was not found; see /content/ollama-install.log")
+    os.chmod(binary, 0o755)
+    ollama_log("Manual Ollama installation completed: " + binary)
+
+try:
+    install_ollama()
+    ollama_executable = shutil.which("ollama") or next((str(p) for p in (Path("/usr/bin/ollama"), Path("/usr/local/bin/ollama")) if p.exists()), None)
+    if not ollama_executable:
+        raise RuntimeError("Ollama installation completed but no executable is on PATH. See /content/ollama-install.log")
+    version_result = subprocess.run([ollama_executable, "--version"], text=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=30, check=False)
+    ollama_log("Ollama binary check: " + (version_result.stdout or "").strip())
+    if version_result.returncode != 0:
+        raise RuntimeError("Ollama executable failed its --version check")
+    # Reuse a healthy server when this entire cell is run again.
+    try:
+        tags_response = requests.get("http://127.0.0.1:11434/api/tags", timeout=3)
+        tags_response.raise_for_status()
         ollama_ready = True
+        ollama_log("An existing Ollama server is already responding.")
     except Exception:
         ollama_ready = False
     if not ollama_ready:
-        ollama_process = subprocess.Popen(["ollama", "serve"], stdout=open("/content/ollama.log", "w"), stderr=subprocess.STDOUT)
-    for _ in range(45):
+        server_env = os.environ.copy()
+        server_env["OLLAMA_HOST"] = "127.0.0.1:11434"
+        server_env["OLLAMA_FLASH_ATTENTION"] = "1"
+        server_env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
+        ollama_server_log = open(ollama_server_log_path, "a", encoding="utf-8")
+        server_env["OLLAMA_NUM_PARALLEL"] = "1"
+        server_env["OLLAMA_KEEP_ALIVE"] = "30m"
+        ollama_process = subprocess.Popen([ollama_executable, "serve"],
+            stdout=ollama_server_log, stderr=subprocess.STDOUT, env=server_env)
+        globals()["ollama_server_log"] = ollama_server_log
+    for _ in range(90):
         try:
-            requests.get("http://127.0.0.1:11434/api/tags", timeout=2).raise_for_status()
+            tags_response = requests.get("http://127.0.0.1:11434/api/tags", timeout=3)
+            tags_response.raise_for_status()
             ollama_ready = True
             break
         except Exception:
+            if ollama_process is not None and ollama_process.poll() is not None:
+                raise RuntimeError(f"Ollama server process exited with code {ollama_process.returncode}. See {ollama_server_log_path}")
             time.sleep(2)
     if not ollama_ready:
-        raise RuntimeError("Ollama server did not become ready")
-    pulled = subprocess.run(["ollama", "pull", model], text=True)
-    if pulled.returncode != 0 and model != "qwen3.5:0.8b":
-        print("Selected model download failed; trying qwen3.5:0.8b instead.")
-        model = "qwen3.5:0.8b"
-        subprocess.run(["ollama", "pull", model], check=True)
-    elif pulled.returncode != 0:
-        raise RuntimeError("Ollama could not download the fallback vision model")
+        raise RuntimeError(f"Ollama API did not become ready within 3 minutes. See {ollama_server_log_path}")
+
+    # Try the VRAM-selected vision-language model first; if download fails, use a smaller
+    # official Qwen3.5 vision model so both text reports and image review still work.
+    model_candidates = [model]
+    fallback = "qwen3.5:4b" if vram_free_gb >= 6 else "qwen3.5:2b" if vram_free_gb >= 3 else "qwen3.5:0.8b"
+    if fallback not in model_candidates:
+        model_candidates.append(fallback)
+    if "qwen3.5:0.8b" not in model_candidates:
+        model_candidates.append("qwen3.5:0.8b")
+    model_ready = False
+    model_errors = []
+    for candidate in model_candidates:
+        ollama_log(f"Pulling Ollama model {candidate}. This may take a few minutes on a first run; download output will be saved in /content/ollama-install.log ...")
+        try:
+            pull = subprocess.run([ollama_executable, "pull", candidate], text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=5400, check=False)
+        except Exception as exc:
+            model_errors.append(f"{candidate}: pull failed: {exc}")
+            ollama_log(f"Model pull failed for {candidate}: {exc}")
+            continue
+        pull_text = (pull.stdout or "").strip()
+        if pull_text:
+            print(pull_text[-5000:])
+            ollama_log(f"Pull output for {candidate}:\n{pull_text[-10000:]}")
+        if pull.returncode != 0:
+            model_errors.append(f"{candidate}: pull exit code {pull.returncode}")
+            continue
+        try:
+            tags = requests.get("http://127.0.0.1:11434/api/tags", timeout=10).json().get("models", [])
+            installed_names = [item.get("name", "") for item in tags]
+            if candidate not in installed_names and candidate + ":latest" not in installed_names:
+                model_errors.append(f"{candidate}: model tag missing after pull")
+                continue
+            # A real prompt proves model loading works, not merely that the server responds.
+            test = requests.post("http://127.0.0.1:11434/api/chat", json={
+                "model": candidate, "stream": False,
+                "options": {"num_ctx": 1024, "num_predict": 24, "temperature": 0},
+                "messages": [{"role": "user", "content": "Reply with the single word READY."}]}, timeout=240)
+            test.raise_for_status()
+            reply = test.json().get("message", {}).get("content", "").strip()
+            if not reply:
+                raise RuntimeError("model loaded but returned an empty test response")
+            model = candidate
+            model_ready = True
+            ollama_log(f"Ollama is healthy. Model {model} replied to a test prompt: {reply[:120]}")
+            break
+        except Exception as exc:
+            model_errors.append(f"{candidate}: {exc}")
+    if not model_ready:
+        raise RuntimeError("No Qwen3.5 model could be pulled and tested. " + " | ".join(model_errors))
 except Exception as exc:
     ollama_ready = False
     model = ""
     print("WARNING: Ollama setup was not completed:", exc)
-    print("The dashboard and backend will still start. AI features will show as unavailable.")
+    print("The dashboard and backend will still start, but AI report and vision features will be unavailable.")
+    print("Diagnostic logs: /content/ollama-install.log and /content/ollama-server.log")
 
 # Colab normally includes Node.js. This block is safe to run by itself too:
 # initialise the flag before the try/except so NameError cannot occur.
@@ -230,7 +380,10 @@ env["ADMIN_EMAIL"] = "admin@smartroad.local"
 env["ADMIN_PASSWORD"] = admin_password
 env["ROTATE_ADMIN_PASSWORD"] = "1"
 env["OLLAMA_BASE_URL"] = "http://127.0.0.1:11434"
-env["OLLAMA_MODEL"] = model
+env["OLLAMA_MODEL"] = model or "qwen3.5:4b"
+env["OLLAMA_NUM_CTX"] = "8192"
+env["OLLAMA_FLASH_ATTENTION"] = "1"
+env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
 env["YOLO_MODEL_PATH"] = str(YOLO_CHECKPOINT) if YOLO_CHECKPOINT.is_file() else ""
 env["RDD_YOLO_ROOT"] = str(RDD_ROOT) if RDD_ROOT.exists() else ""
 env["OLLAMA_NUM_PARALLEL"] = "1"
@@ -282,11 +435,19 @@ if not api_ready:
 openapi_response = requests.get("http://127.0.0.1:8000/openapi.json", timeout=10)
 openapi_response.raise_for_status()
 openapi_paths = set(openapi_response.json().get("paths", {}))
-required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status"}
+required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status", "/api/weather", "/api/infrastructure-layers", "/api/llm/status", "/api/llm/report"}
 missing_api_paths = required_api_paths - openapi_paths
 if missing_api_paths:
     raise RuntimeError("Backend is missing required endpoints: " + ", ".join(sorted(missing_api_paths)))
 print("Backend API contract check passed.")
+try:
+    llm_check = requests.get("http://127.0.0.1:8000/api/llm/status", timeout=5).json()
+    print("Ollama backend status:", "READY" if llm_check.get("configured") else "NOT READY",
+          "| model:", llm_check.get("model") or "not configured")
+    if not llm_check.get("configured"):
+        print("Ollama diagnostic log: /content/ollama-install.log; server log: /content/ollama-server.log")
+except Exception as exc:
+    print("WARNING: Could not read Ollama status from backend:", exc)
 
 # Install Cloudflare Quick Tunnel to expose the Colab localhost services.
 cloudflared = shutil.which("cloudflared")

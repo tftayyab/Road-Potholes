@@ -16,13 +16,14 @@ except ImportError:  # Optional in minimal local test environments; installed fr
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
 from sqlalchemy.orm import Session
 from sqlalchemy import func, inspect, text
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 from .db import Base, engine, get_db, SessionLocal
-from .models import User, RoadSegment, Defect, SensorObservation, SensorWindowEvent, CitizenReport, Repair, IgnoreRule, Device, AuditLog, NetworkSnapshot
+from .models import User, RoadSegment, Defect, SensorObservation, SensorWindowEvent, CitizenReport, Repair, IgnoreRule, Device, AuditLog, NetworkSnapshot, InfrastructureLayer
 from .security import hash_password, verify_password, create_token, current_user, optional_current_user, require_roles
 from .graph import G, ALGORITHMS, calculate_route, graph_payload, import_osm_karachi, load_graph_cache, load_graph_payload
 from .scoring import condition_band, observation_confidence, classify_vibration, update_condition
@@ -58,6 +59,10 @@ app = FastAPI(title="Smart Road Intelligence System", version="2.0.0",
 # API authentication uses Bearer headers, not cookies; wildcard origins therefore do not need credentials.
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
                    allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+
+DEMO_EVIDENCE_DIR = Path(__file__).resolve().parent / "static" / "road-evidence"
+DEMO_EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/demo-evidence", StaticFiles(directory=str(DEMO_EVIDENCE_DIR)), name="demo-evidence")
 
 
 # ---------- Schemas ----------
@@ -333,11 +338,14 @@ def road_detail(road_id: str, db: Session = Depends(get_db), user: User = Depend
 
 
 @app.get("/api/map-data")
-def map_data(db: Session = Depends(get_db)):
+def map_data(db: Session = Depends(get_db), user: User = Depends(current_user)):
     graph = graph_payload()
     graph["roads"] = [road_dict(r) for r in db.query(RoadSegment).all()]
     graph["defects"] = [defect_dict(d) for d in db.query(Defect).filter(Defect.status != "Rejected").all()]
     graph["source_note"] = "Road graph is a simulated demonstration unless the OSM import is run. Defect markers are synthetic or user-submitted as labelled."
+    # Utility / pipeline maps can describe sensitive infrastructure; citizens do not receive them.
+    graph["infrastructure_layers"] = ([] if user.role == "citizen" else
+        [infrastructure_layer_dict(layer) for layer in db.query(InfrastructureLayer).order_by(InfrastructureLayer.created_at.desc()).all()])
     return graph
 
 
@@ -772,6 +780,182 @@ def add_device(payload: DeviceIn, db: Session = Depends(get_db), user: User = De
     return {"id": device.id, "message": "Device registered"}
 
 
+# ---------- Utility / infrastructure map overlays ----------
+def infrastructure_layer_dict(layer: InfrastructureLayer):
+    return {"id": layer.id, "name": layer.name, "category": layer.category, "color": layer.color,
+            "geojson": layer.geojson, "source_filename": layer.source_filename,
+            "feature_count": layer.feature_count, "created_by": layer.created_by, "created_at": dt_iso(layer.created_at)}
+
+
+def validate_geojson_document(document: dict):
+    if not isinstance(document, dict):
+        raise HTTPException(400, "GeoJSON must be a JSON object")
+    kind = document.get("type")
+    if kind == "Feature":
+        document = {"type": "FeatureCollection", "features": [document]}
+    elif kind in {"LineString", "MultiLineString", "Polygon", "MultiPolygon", "Point", "MultiPoint", "GeometryCollection"}:
+        document = {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": document}]}
+    if document.get("type") != "FeatureCollection" or not isinstance(document.get("features"), list):
+        raise HTTPException(400, "Upload a GeoJSON FeatureCollection, Feature, or geometry")
+    if not document["features"]:
+        raise HTTPException(400, "The GeoJSON file contains no features")
+    if len(document["features"]) > 50000:
+        raise HTTPException(413, "The file contains too many features (maximum 50,000)")
+    allowed = {"Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon", "GeometryCollection"}
+    for index, feature in enumerate(document["features"]):
+        if not isinstance(feature, dict) or feature.get("type") != "Feature":
+            raise HTTPException(400, f"Feature {index + 1} is not a valid GeoJSON Feature")
+        geometry = feature.get("geometry")
+        if not isinstance(geometry, dict) or geometry.get("type") not in allowed:
+            raise HTTPException(400, f"Feature {index + 1} has an unsupported or missing geometry")
+        if geometry.get("type") == "GeometryCollection":
+            if not isinstance(geometry.get("geometries", []), list):
+                raise HTTPException(400, f"Feature {index + 1} has invalid GeometryCollection")
+            coordinate_root = []
+        else:
+            coordinate_root = geometry.get("coordinates")
+            if not coordinate_root:
+                raise HTTPException(400, f"Feature {index + 1} has no coordinates")
+        def check_positions(value):
+            if not isinstance(value, list):
+                raise HTTPException(400, f"Feature {index + 1} has invalid coordinate structure")
+            if len(value) >= 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value[:2]):
+                lon, lat = float(value[0]), float(value[1])
+                if not math.isfinite(lon) or not math.isfinite(lat) or not (-180 <= lon <= 180 and -90 <= lat <= 90):
+                    raise HTTPException(400, f"Feature {index + 1} coordinates must be longitude/latitude in WGS84 (EPSG:4326)")
+                return
+            for child in value:
+                check_positions(child)
+        if coordinate_root:
+            check_positions(coordinate_root)
+        if geometry.get("type") == "GeometryCollection":
+            for nested in geometry.get("geometries", []):
+                if not isinstance(nested, dict) or nested.get("type") not in allowed:
+                    raise HTTPException(400, f"Feature {index + 1} has an invalid nested geometry")
+                if nested.get("type") == "GeometryCollection":
+                    continue
+                check_positions(nested.get("coordinates", []))
+    return document
+
+
+@app.get("/api/infrastructure-layers")
+def list_infrastructure_layers(db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "official", "inspector", "analyst"))):
+    return [infrastructure_layer_dict(layer) for layer in db.query(InfrastructureLayer).order_by(InfrastructureLayer.created_at.desc()).all()]
+
+
+@app.post("/api/infrastructure-layers")
+def upload_infrastructure_layer(name: str = Form(...), category: str = Form("custom"),
+                                color: str = Form("#2563eb"), file: UploadFile = File(...),
+                                db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "official", "inspector", "analyst"))):
+    clean_name = name.strip()[:140]
+    if len(clean_name) < 2:
+        raise HTTPException(400, "Layer name must contain at least two characters")
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise HTTPException(400, "Choose a valid hex colour, for example #2563eb")
+    if not (file.filename or "").lower().endswith((".geojson", ".json")):
+        raise HTTPException(415, "Upload a .geojson or .json file. Export shapefiles as GeoJSON from QGIS first.")
+    raw = file.file.read(20 * 1024 * 1024 + 1)
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(413, "GeoJSON upload exceeds the 20 MB limit")
+    try:
+        document = validate_geojson_document(json.loads(raw.decode("utf-8-sig")))
+    except UnicodeDecodeError as exc:
+        raise HTTPException(400, "The GeoJSON file must be UTF-8 encoded") from exc
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, f"Invalid JSON at line {exc.lineno}, column {exc.colno}") from exc
+    layer = InfrastructureLayer(name=clean_name, category=category[:60], color=color.lower(),
+        geojson=document, source_filename=Path(file.filename or "uploaded.geojson").name[:255],
+        feature_count=len(document["features"]), created_by=user.email)
+    db.add(layer); db.flush()
+    write_audit(db, user, "infrastructure_layer.uploaded", "infrastructure_layer", layer.id,
+                {"name": layer.name, "category": layer.category, "features": layer.feature_count})
+    db.commit(); db.refresh(layer)
+    return infrastructure_layer_dict(layer)
+
+
+@app.delete("/api/infrastructure-layers/{layer_id}")
+def delete_infrastructure_layer(layer_id: int, db: Session = Depends(get_db),
+                                user: User = Depends(require_roles("super_admin", "official", "inspector"))):
+    layer = db.get(InfrastructureLayer, layer_id)
+    if not layer:
+        raise HTTPException(404, "Infrastructure layer not found")
+    write_audit(db, user, "infrastructure_layer.deleted", "infrastructure_layer", layer.id, {"name": layer.name})
+    db.delete(layer); db.commit()
+    return {"deleted": layer_id}
+
+
+# ---------- Weather context (Open-Meteo; no API key) ----------
+WEATHER_CURRENT_FIELDS = "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,showers,wind_speed_10m,wind_gusts_10m,weather_code"
+WEATHER_DAILY_FIELDS = "weather_code,temperature_2m_max,temperature_2m_min,temperature_2m_mean,relative_humidity_2m_mean,precipitation_sum,rain_sum,precipitation_hours,wind_speed_10m_max,wind_gusts_10m_max"
+
+def fetch_weather_context(latitude: float, longitude: float, history_days: int = 7):
+    params = {"latitude": latitude, "longitude": longitude, "timezone": "auto",
+              "current": WEATHER_CURRENT_FIELDS, "daily": WEATHER_DAILY_FIELDS, "forecast_days": 7}
+    forecast_response = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=15)
+    forecast_response.raise_for_status()
+    forecast = forecast_response.json()
+    today = datetime.now(timezone.utc).date()
+    history_end = today - timedelta(days=1)
+    history_start = history_end - timedelta(days=max(1, min(14, history_days)) - 1)
+    history_params = {"latitude": latitude, "longitude": longitude, "start_date": history_start.isoformat(),
+                      "end_date": history_end.isoformat(), "timezone": "auto", "daily": WEATHER_DAILY_FIELDS}
+    history = {}
+    try:
+        history_response = requests.get("https://archive-api.open-meteo.com/v1/archive", params=history_params, timeout=15)
+        history_response.raise_for_status(); history = history_response.json()
+    except Exception as exc:
+        history = {"unavailable_reason": str(exc)}
+    h_daily = history.get("daily", {}) if isinstance(history, dict) else {}
+    means = h_daily.get("temperature_2m_mean", []) or []
+    rains = h_daily.get("precipitation_sum", []) or []
+    valid_means = [float(v) for v in means if v is not None]
+    valid_rains = [float(v) for v in rains if v is not None]
+    humidities = h_daily.get("relative_humidity_2m_mean", []) or []
+    valid_humidities = [float(v) for v in humidities if v is not None]
+    daily = forecast.get("daily", {}) or {}
+    forecast_temps = [float(v) for v in (daily.get("temperature_2m_mean", []) or []) if v is not None]
+    forecast_rains = [float(v) for v in (daily.get("precipitation_sum", []) or []) if v is not None]
+    forecast_winds = [float(v) for v in (daily.get("wind_speed_10m_max", []) or []) if v is not None]
+    forecast_humidities = [float(v) for v in (daily.get("relative_humidity_2m_mean", []) or []) if v is not None]
+    weather_descriptions = {0:"Clear sky",1:"Mainly clear",2:"Partly cloudy",3:"Overcast",
+        45:"Fog",48:"Depositing rime fog",51:"Light drizzle",53:"Moderate drizzle",55:"Dense drizzle",
+        56:"Light freezing drizzle",57:"Dense freezing drizzle",61:"Slight rain",63:"Moderate rain",65:"Heavy rain",
+        66:"Light freezing rain",67:"Heavy freezing rain",71:"Slight snowfall",73:"Moderate snowfall",75:"Heavy snowfall",
+        77:"Snow grains",80:"Slight rain showers",81:"Moderate rain showers",82:"Violent rain showers",
+        85:"Slight snow showers",86:"Heavy snow showers",95:"Thunderstorm",96:"Thunderstorm with slight hail",99:"Thunderstorm with heavy hail"}
+    current = dict(forecast.get("current", {}) or {})
+    current["weather_description"] = weather_descriptions.get(current.get("weather_code"), "Weather description unavailable")
+    daily = dict(daily)
+    daily["weather_description"] = [weather_descriptions.get(code, "Unknown conditions") for code in daily.get("weather_code", [])]
+    return {"source": "Open-Meteo", "attribution": "Weather data by Open-Meteo.com (CC BY 4.0)",
+        "latitude": latitude, "longitude": longitude, "timezone": forecast.get("timezone"),
+        "current": current, "forecast": daily,
+        "history": {"start_date": history_start.isoformat(), "end_date": history_end.isoformat(),
+            "daily": h_daily, "average_temperature_c": round(sum(valid_means)/len(valid_means), 1) if valid_means else None,
+            "average_relative_humidity_percent": round(sum(valid_humidities)/len(valid_humidities), 1) if valid_humidities else None,
+            "total_precipitation_mm": round(sum(valid_rains), 1) if valid_rains else None,
+            "days_with_rain": sum(1 for v in valid_rains if v > 0.1),
+            "note": "Historical values are reanalysis estimates, not a local roadside weather-station measurement." if valid_means else "Historical archive data unavailable."},
+        "forecast_summary": {"days": len(daily.get("time", [])),
+            "average_temperature_c": round(sum(forecast_temps)/len(forecast_temps),1) if forecast_temps else None,
+            "average_relative_humidity_percent": round(sum(forecast_humidities)/len(forecast_humidities),1) if forecast_humidities else None,
+            "total_precipitation_mm": round(sum(forecast_rains),1) if forecast_rains else None,
+            "days_with_rain": sum(1 for v in forecast_rains if v > 0.1),
+            "maximum_daily_wind_speed_kmh": round(max(forecast_winds),1) if forecast_winds else None,
+            "maximum_temperature_c": round(max([float(v) for v in (daily.get("temperature_2m_max", []) or []) if v is not None]),1) if any(v is not None for v in (daily.get("temperature_2m_max", []) or [])) else None,
+            "minimum_temperature_c": round(min([float(v) for v in (daily.get("temperature_2m_min", []) or []) if v is not None]),1) if any(v is not None for v in (daily.get("temperature_2m_min", []) or [])) else None},
+        "units": forecast.get("current_units", {})}
+
+
+@app.get("/api/weather")
+def weather_context(latitude: float = Query(24.89, ge=-90, le=90), longitude: float = Query(67.075, ge=-180, le=180),
+                    history_days: int = Query(7, ge=1, le=14)):
+    try:
+        return fetch_weather_context(latitude, longitude, history_days)
+    except Exception as exc:
+        raise HTTPException(503, f"Weather service is temporarily unavailable: {exc}") from exc
+
+
 # ---------- Analytics, reports and context ----------
 @app.get("/api/survey/coverage")
 def survey_coverage(db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "official", "inspector", "analyst"))):
@@ -896,53 +1080,230 @@ def export_report(kind: str = Query(default="roads", pattern="^(roads|defects|ob
 
 
 @app.get("/api/root-cause")
-def root_cause(db: Session = Depends(get_db)):
-    # No verified pipeline, drainage, construction or rainfall dataset is included by default.
-    return {"title": "Contextual intelligence", "status": "limited-data mode",
+def root_cause(db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "official", "inspector", "analyst"))):
+    roads = db.query(RoadSegment).all()
+    layers = db.query(InfrastructureLayer).order_by(InfrastructureLayer.created_at.desc()).all()
+    latitude = sum(r.latitude for r in roads) / len(roads) if roads else 24.89
+    longitude = sum(r.longitude for r in roads) / len(roads) if roads else 67.075
+    try:
+        weather = fetch_weather_context(latitude, longitude, 7)
+        history = weather.get("history", {})
+        rainfall_evidence = (f"Open-Meteo reports {history.get('total_precipitation_mm')} mm precipitation over "
+            f"{history.get('start_date')} to {history.get('end_date')}; estimated daily reanalysis for the mapped-area centre.")
+        rainfall_confidence = "weather context only; not evidence that rain caused a specific defect"
+    except Exception as exc:
+        weather = {"available": False, "error": str(exc)}
+        rainfall_evidence = "Weather service unavailable; rainfall context was not retrieved for this request."
+        rainfall_confidence = "not assessed"
+    utility_evidence = (f"{len(layers)} user-supplied utility map layer(s) available: " +
+        ", ".join(f"{layer.name} ({layer.category}, {layer.feature_count} features)" for layer in layers[:12])
+        if layers else "No user utility layers have been uploaded yet.")
+    return {"title": "Contextual intelligence", "status": "context available; causation unproven",
+            "area_context": {"latitude": round(latitude, 5), "longitude": round(longitude, 5), "weather": weather},
             "possible_factors": [
-                {"factor": "Rainfall / water accumulation", "evidence": "No historical rainfall series is connected in this starter.", "confidence": "not assessed"},
-                {"factor": "Utility excavation / pipeline work", "evidence": "No verified Karachi utility or permit layer is connected.", "confidence": "not assessed"},
-                {"factor": "Traffic loading", "evidence": "No measured traffic counts are connected.", "confidence": "not assessed"},
+                {"factor": "Rainfall / water accumulation", "evidence": rainfall_evidence, "confidence": rainfall_confidence},
+                {"factor": "Utility excavation / pipeline work", "evidence": utility_evidence + " The prototype displays these layers for human spatial review; it does not establish an excavation event or automatic spatial causation.", "confidence": "context only; layer accuracy and dates need verification"},
+                {"factor": "Traffic loading", "evidence": "No measured traffic-count or axle-load dataset is connected.", "confidence": "not assessed"},
                 {"factor": "Repeated vibration events", "evidence": f"{db.query(SensorObservation).count()} single-sample records and {db.query(SensorWindowEvent).count()} classified windows; simulated and real records are separately labelled.", "confidence": "signal evidence only; not causal proof"},
                 {"factor": "Previous repairs", "evidence": f"{db.query(Repair).count()} repair history records; some may be synthetic demo rows.", "confidence": "depends on record provenance"}
             ],
-            "warning": "Correlation is not causation. This module intentionally does not infer that a pipeline, rain event or contractor caused a defect without verified supporting data."}
+            "warning": "Correlation is not causation. Nearby pipes, rain, traffic or repairs do not prove why a pothole formed. Check source, date, location accuracy and field evidence before drawing conclusions."}
 
 
 # ---------- Ollama: grounded summaries only ----------
 @app.get("/api/llm/status")
 def llm_status():
     base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    model = os.getenv("OLLAMA_MODEL", "")
+    model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
     try:
         response = requests.get(base + "/api/tags", timeout=3); response.raise_for_status()
         names = [m.get("name") for m in response.json().get("models", [])]
-        return {"available": True, "model": model, "models": names, "configured": bool(model and model in names)}
+        configured = model in names or (model + ":latest") in names or (model.endswith(":latest") and model[:-7] in names)
+        return {"available": True, "model": model, "models": names, "configured": bool(configured)}
     except Exception as exc:
         return {"available": False, "model": model, "models": [], "configured": False, "message": str(exc)}
+
+
+def build_facts_only_report(facts: dict, reason: str = "") -> str:
+    """Readable, deterministic report used only when Ollama cannot generate one."""
+    scope = facts.get("report_scope", {})
+    dashboard = facts.get("overall_dashboard", {})
+    roads = facts.get("road_condition", {})
+    defects = facts.get("defects", {})
+    citizens = defects.get("citizen_reports", {})
+    field = facts.get("field_operations", {})
+    maintenance = facts.get("maintenance", {})
+    weather = facts.get("weather_context", {}) or {}
+    current = weather.get("current", {}) or {}
+    history = weather.get("history", {}) or {}
+    historical_daily = history.get("daily", {}) or {}
+    forecast = weather.get("forecast_summary", {}) or {}
+    forecast_daily = weather.get("forecast", {}) or {}
+    utilities = facts.get("infrastructure_overlays", [])
+    bands = roads.get("condition_bands", []) or []
+    priorities = facts.get("priority_roads", []) or []
+    def val(value, suffix=""):
+        return "Not available" if value is None else f"{value}{suffix}"
+    lines = [
+        "SMART ROAD INTELLIGENCE — AUTOMATED FACTS REPORT",
+        f"Report area: {scope.get('area', 'Mapped network area')} (approximate centre: {scope.get('latitude', '—')}, {scope.get('longitude', '—')}).",
+        f"Generated: {scope.get('generated_at', 'Not recorded')}.",
+        "",
+        "1. EXECUTIVE OVERVIEW",
+        f"The system currently stores {dashboard.get('segments', roads.get('total_segments', 0))} road-segment record(s), {defects.get('total', 0)} defect record(s), {citizens.get('total', 0)} citizen report(s), and {maintenance.get('repair_records', 0)} repair record(s).",
+        f"Average road-condition score among sufficiently assessed segments: {val(roads.get('average_score_assessed_only'), '/100')}. Higher scores indicate better recorded condition.",
+        f"Only {roads.get('assessed_segments', 0)} of {roads.get('total_segments', 0)} segments have enough observations for the basic assessment; {roads.get('unassessed_segments', 0)} need more survey data.",
+        "",
+        "2. ROAD CONDITION",
+        "Condition-band counts: " + (", ".join(f"{b.get('name', 'Unknown')}: {b.get('count', 0)}" for b in bands) if bands else "No band counts available."),
+        f"Average stored deterioration trend: {val(roads.get('mean_recorded_monthly_deterioration'), ' score points/month')}. This is based on stored trend fields, not a validated long-term prediction.",
+        "",
+        "3. DEFECTS AND CITIZEN REPORTS",
+        f"Defect categories: {json.dumps(defects.get('by_type', {}), ensure_ascii=False)}.",
+        f"Defect review statuses: {json.dumps(defects.get('by_review_status', {}), ensure_ascii=False)}.",
+        f"Citizen reports with attached evidence: {citizens.get('with_photo', 0)}; synthetic demo illustrations: {citizens.get('synthetic_demo_illustrations', 0)}; non-demo uploaded photos: {citizens.get('uploaded_photos_not_demo', 0)}.",
+        "Synthetic illustrations are examples only. They are not real road photographs or verified resident submissions.",
+        "",
+        "4. WEATHER — RECENT AND EXPECTED",
+        f"Weather source: {weather.get('source', 'Not available')}. Current temperature: {val(current.get('temperature_2m'), ' °C')}; relative humidity: {val(current.get('relative_humidity_2m'), ' %')}; wind speed: {val(current.get('wind_speed_10m'), ' km/h')}; current precipitation: {val(current.get('precipitation'), ' mm')}.",
+        f"Current weather description: {current.get('weather_description', 'Not available')}.",
+        f"Recent period {history.get('start_date', '—')} to {history.get('end_date', '—')}: average temperature {val(history.get('average_temperature_c'), ' °C')}; average relative humidity {val(history.get('average_relative_humidity_percent'), ' %')}; total precipitation {val(history.get('total_precipitation_mm'), ' mm')}; days with rain {val(history.get('days_with_rain'))}.",
+        "Recent daily values: " + ("; ".join(f"{day}: mean temperature {val((historical_daily.get('temperature_2m_mean') or [])[i] if i < len(historical_daily.get('temperature_2m_mean') or []) else None, ' °C')}, mean humidity {val((historical_daily.get('relative_humidity_2m_mean') or [])[i] if i < len(historical_daily.get('relative_humidity_2m_mean') or []) else None, ' %')}, precipitation {val((historical_daily.get('precipitation_sum') or [])[i] if i < len(historical_daily.get('precipitation_sum') or []) else None, ' mm')}" for i,day in enumerate(historical_daily.get('time', [])[:14])) if historical_daily.get('time') else "Daily historical breakdown unavailable."),
+        f"Next {forecast.get('days', 0)} forecast day(s): average daily temperature {val(forecast.get('average_temperature_c'), ' °C')}; average relative humidity {val(forecast.get('average_relative_humidity_percent'), ' %')}; minimum/maximum temperature {val(forecast.get('minimum_temperature_c'), ' °C')} / {val(forecast.get('maximum_temperature_c'), ' °C')}; total precipitation {val(forecast.get('total_precipitation_mm'), ' mm')}; rainy days {val(forecast.get('days_with_rain'))}; maximum daily wind speed {val(forecast.get('maximum_daily_wind_speed_kmh'), ' km/h')}.",
+        "Daily forecast: " + ("; ".join(f"{day}: {((forecast_daily.get('weather_description') or [])[i] if i < len(forecast_daily.get('weather_description') or []) else 'conditions unavailable')}, min/max temperature {val((forecast_daily.get('temperature_2m_min') or [])[i] if i < len(forecast_daily.get('temperature_2m_min') or []) else None, ' °C')} / {val((forecast_daily.get('temperature_2m_max') or [])[i] if i < len(forecast_daily.get('temperature_2m_max') or []) else None, ' °C')}, mean humidity {val((forecast_daily.get('relative_humidity_2m_mean') or [])[i] if i < len(forecast_daily.get('relative_humidity_2m_mean') or []) else None, ' %')}, precipitation {val((forecast_daily.get('precipitation_sum') or [])[i] if i < len(forecast_daily.get('precipitation_sum') or []) else None, ' mm')}, max wind {val((forecast_daily.get('wind_speed_10m_max') or [])[i] if i < len(forecast_daily.get('wind_speed_10m_max') or []) else None, ' km/h')}" for i,day in enumerate(forecast_daily.get('time', [])[:7])) if forecast_daily.get('time') else "Daily forecast details unavailable."),
+        history.get('note', "Historical weather note: values may be unavailable."),
+        "Weather is area-level forecast/reanalysis context, not a weather station at each defect location.",
+        "",
+        "5. MOTORCYCLE AND VIBRATION DATA",
+        f"Registered devices: {field.get('devices', 0)}; sensor observations: {field.get('sensor_observations', 0)}; simulated sensor observations: {field.get('simulated_sensor_observations', 0)}.",
+        f"Vibration-window events: {field.get('vibration_window_events', 0)}; classifications: {json.dumps(field.get('vibration_classes', {}), ensure_ascii=False)}.",
+        f"Vibration model modes: {json.dumps(field.get('vibration_model_modes', {}), ensure_ascii=False)}. Heuristic or synthetic results are not confirmed pothole detections.",
+        "",
+        "6. MAINTENANCE AND OUTLOOK",
+        f"Repair records: {maintenance.get('repair_records', 0)}; recorded cost including synthetic demo entries: PKR {maintenance.get('recorded_cost_pkr_including_demo', 0):,.0f}.",
+        f"Average recorded score improvement after repairs: {val(maintenance.get('mean_recorded_improvement'), ' points')}.",
+        maintenance.get('outlook_methodology', "Maintenance method not supplied."),
+        "Rule-based inspection queue: " + ("; ".join(f"{item.get('road_name', 'Unnamed road')}: {item.get('priority', 'Unranked')} priority, {item.get('recommended_window', 'window not set')}, risk score {val(item.get('risk_score'))}" for item in (maintenance.get('rule_based_outlook') or [])[:8]) if maintenance.get('rule_based_outlook') else "No rule-based inspection queue is available."),
+        "30-day and 90-day condition scenarios: " + ("; ".join(f"{item.get('road_name', 'Unnamed road')}: current {val(item.get('current_score'), '/100')}, 30-day scenario {val(item.get('scenario_score_30_days'), '/100')}, 90-day scenario {val(item.get('scenario_score_90_days'), '/100')}" for item in (facts.get('illustrative_condition_scenarios') or [])[:8]) if facts.get('illustrative_condition_scenarios') else "No assessed road has enough trend data to calculate an illustrative scenario."),
+        "These are simple linear scenarios from stored trend fields. They are not trained predictions or guarantees.",
+        "",
+        "7. LOCATION AND UTILITY MAPS",
+        f"Uploaded infrastructure layers: {len(utilities)}. " + (", ".join(f"{item.get('name')} ({item.get('category')}, {item.get('features')} feature(s))" for item in utilities) if utilities else "No custom water, gas, sewer or other utility layers are currently uploaded."),
+        "Utility proximity is context only. It does not prove that a pipeline leak or excavation caused any road damage.",
+        "",
+        "8. PRIORITY ROADS",
+    ]
+    if priorities:
+        lines.extend(f"- {item.get('road_name', 'Unnamed road')}: {item.get('status', 'Unclassified')}, score {val(item.get('condition_score'), '/100')}, triage priority {val(item.get('priority_score'))}." for item in priorities[:8])
+    else:
+        lines.append("No ranked priority-road records are available.")
+    lines += ["", "9. DATA QUALITY AND LIMITATIONS",
+        "This is a deterministic facts report because Ollama did not complete the requested AI response. It is not an AI-generated interpretation.",
+        "Some starter road, defect, motorcycle, repair and citizen records are synthetic and must be distinguished from real field records.",
+        "OpenStreetMap provides road geometry, not measured road condition. Weather history is reanalysis; the forecast is model output.",
+        "No rainfall, nearby utility, traffic or repair record should be treated as proven cause without verified local evidence. Inspectors must verify every reported issue before operational decisions."]
+    if reason:
+        lines += ["", f"Ollama status: {reason}"]
+    return "\n".join(lines)
 
 
 @app.post("/api/llm/report")
 def llm_report(db: Session = Depends(get_db), user: User = Depends(current_user)):
     stats = summary(db)
     analytics_data = analytics(db)
-    facts = {"dashboard_metrics": stats, "condition_bands": analytics_data["condition_bands"],
-             "top_priority_roads": analytics_data["priority_roads"][:5],
-             "data_warning": "Demo records are synthetic unless otherwise marked. Do not invent causes or exact repair instructions."}
-    base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    model = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+    roads = db.query(RoadSegment).all()
+    defects = db.query(Defect).all()
+    reports = db.query(CitizenReport).all()
+    repairs = db.query(Repair).all()
+    observations = db.query(SensorObservation).all()
+    vibration_events = db.query(SensorWindowEvent).all()
+    devices = db.query(Device).all()
+    layers = db.query(InfrastructureLayer).all()
+    assessed = [r for r in roads if r.observation_count >= 2 and r.status != "Insufficient data" and r.condition_score is not None]
+    center_lat = sum(r.latitude for r in roads) / len(roads) if roads else 24.89
+    center_lon = sum(r.longitude for r in roads) / len(roads) if roads else 67.075
+    weather = None
     try:
-        response = requests.post(base + "/api/chat", json={"model": model, "stream": False,
-            "options": {"num_ctx": 4096, "temperature": 0.2},
-            "messages": [{"role": "system", "content": "You write concise municipal road inspection summaries. Use only supplied JSON facts. Separate simulated data from verified data. Never invent locations, causes, measurements or predictions. State limitations."},
-                         {"role": "user", "content": "Create an executive summary and 3 cautious next actions from this data: " + str(facts)}]}, timeout=120)
-        response.raise_for_status()
-        text = response.json().get("message", {}).get("content", "")
-        return {"available": True, "model": model, "report": text, "facts_used": facts}
+        weather = fetch_weather_context(center_lat, center_lon, 7)
     except Exception as exc:
-        return {"available": False, "model": model,
-                "report": "Ollama is unavailable or the configured model is not installed. Start Ollama and run `ollama pull " + model + "`. No AI report was generated.",
-                "error": str(exc), "facts_used": facts}
+        weather = {"source": "Open-Meteo", "available": False, "error": str(exc),
+                   "note": "Weather could not be retrieved at report generation time."}
+    defect_types = {}
+    defect_statuses = {}
+    for item in defects:
+        defect_types[item.defect_type] = defect_types.get(item.defect_type, 0) + 1
+        defect_statuses[item.status] = defect_statuses.get(item.status, 0) + 1
+    vibration_classes = {}
+    for event in vibration_events:
+        vibration_classes[event.classification] = vibration_classes.get(event.classification, 0) + 1
+    trends = [float(r.deterioration_per_month or 0) for r in assessed]
+    projections = [{"road_name": r.name, "current_score": round(r.condition_score, 1),
+        "recorded_monthly_deterioration_points": round(float(r.deterioration_per_month or 0), 2),
+        "scenario_score_30_days": round(max(0, min(100, r.condition_score - float(r.deterioration_per_month or 0))), 1),
+        "scenario_score_90_days": round(max(0, min(100, r.condition_score - 3 * float(r.deterioration_per_month or 0))), 1),
+        "note": "Simple linear scenario from the stored trend field; not a trained prediction."}
+        for r in sorted(assessed, key=lambda road: (road.deterioration_per_month or 0), reverse=True)[:8]]
+    facts = {
+        "report_scope": {"area": "Approximate mapped road-network centre", "latitude": round(center_lat, 5),
+                         "longitude": round(center_lon, 5), "generated_at": datetime.now(timezone.utc).isoformat()},
+        "overall_dashboard": stats,
+        "road_condition": {"total_segments": len(roads), "assessed_segments": len(assessed),
+            "unassessed_segments": len(roads)-len(assessed), "average_score_assessed_only": round(sum(r.condition_score for r in assessed)/len(assessed),1) if assessed else None,
+            "condition_bands": analytics_data["condition_bands"], "mean_recorded_monthly_deterioration": round(sum(trends)/len(trends),2) if trends else None,
+            "data_sources": {"simulated_roads": sum(1 for r in roads if r.simulated), "non_simulated_roads": sum(1 for r in roads if not r.simulated)}},
+        "defects": {"total": len(defects), "by_type": defect_types, "by_review_status": defect_statuses,
+            "with_evidence_image": sum(1 for d in defects if d.image_url),
+            "synthetic_demo_illustrations": sum(1 for d in defects if (d.image_url or "").startswith("/demo-evidence/")),
+            "top_severity_events": [{"type": d.defect_type, "severity_1_to_5": d.severity, "confidence": d.confidence,
+                "status": d.status, "source": d.source, "simulated": d.simulated, "description": d.description[:240]}
+                for d in sorted(defects, key=lambda x:(x.severity,x.confidence), reverse=True)[:12]],
+            "citizen_reports": {"total": len(reports), "simulated": sum(1 for r in reports if r.is_simulated),
+                "with_photo": sum(1 for r in reports if r.photo_url),
+                "synthetic_demo_illustrations": sum(1 for r in reports if (r.photo_url or "").startswith("/demo-evidence/")),
+                "uploaded_photos_not_demo": sum(1 for r in reports if r.photo_url and not r.photo_url.startswith("/demo-evidence/")), "statuses": {status:sum(1 for r in reports if r.status==status) for status in sorted({r.status for r in reports})}}},
+        "field_operations": {"devices": len(devices), "sensor_observations": len(observations),
+            "simulated_sensor_observations": sum(1 for o in observations if o.simulated),
+            "vibration_window_events": len(vibration_events), "vibration_classes": vibration_classes,
+            "simulated_vibration_events": sum(1 for v in vibration_events if v.simulated),
+            "vibration_model_modes": {mode:sum(1 for v in vibration_events if v.mode==mode) for mode in sorted({v.mode for v in vibration_events})}},
+        "maintenance": {"repair_records": len(repairs), "simulated_repairs": sum(1 for r in repairs if r.simulated),
+            "recorded_cost_pkr_including_demo": round(sum(r.cost_pkr for r in repairs),2),
+            "mean_recorded_improvement": round(sum((r.after_score-r.before_score) for r in repairs if r.after_score is not None)/max(1,sum(1 for r in repairs if r.after_score is not None)),1) if any(r.after_score is not None for r in repairs) else None,
+            "rule_based_outlook": maintenance_outlook(db)["items"][:8],
+            "outlook_methodology": "Rule-based prioritisation using stored condition, deterioration and survey age. It is not a trained predictive model."},
+        "priority_roads": analytics_data["priority_roads"][:8],
+        "illustrative_condition_scenarios": projections,
+        "infrastructure_overlays": [{"name": l.name, "category": l.category, "features": l.feature_count} for l in layers],
+        "weather_context": weather,
+        "important_limits": ["Starter/demo data is synthetic unless explicitly marked otherwise.",
+            "OSM roads show network geometry, not measured road condition.",
+            "Historical weather is reanalysis data and may not match conditions at a specific road.",
+            "Nearby pipelines, rain or other context do not prove the cause of a pothole.",
+            "The rule-based outlook is not a trained predictive model or an engineering guarantee.",
+            "AI suggestions and citizen reports require human verification."]}
+    base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
+    try:
+        tags_response = requests.get(base + "/api/tags", timeout=5)
+        tags_response.raise_for_status()
+        installed = [m.get("name", "") for m in tags_response.json().get("models", [])]
+        if model not in installed and (model + ":latest") not in installed:
+            raise RuntimeError(f"Configured model '{model}' is not installed. Installed: {', '.join(installed) or 'none'}")
+        response = requests.post(base + "/api/chat", json={"model": model, "stream": False,
+            "options": {"num_ctx": 8192, "temperature": 0.25, "num_predict": 2600},
+            "messages": [
+                {"role": "system", "content": "You are a careful municipal infrastructure analyst writing for an educated non-expert. Produce a detailed, plain-English executive report with clear headings: Executive overview; Road condition now; Defects and citizen reports; Weather recently and next 7 days; Field devices and vibration findings; Maintenance and likely near-term outlook; Location context and utility layers; Recommended actions; Data quality and limitations. Explain what every metric means. Use only supplied facts. Never invent averages, exact forecasts, causation, defect depth, budgets or predictions. Clearly label simulated data and synthetic illustrative SVG evidence; distinguish those illustrations from real uploaded street photographs. Say when data is missing. Do not call a low-confidence AI prediction a confirmed pothole. Weather history is reanalysis and forecast is model output."},
+                {"role": "user", "content": "Write a thorough report for a normal reader using this JSON. Include actual values and units where present. Explain implications and limitations without overstating: " + json.dumps(facts, ensure_ascii=False)}]}, timeout=240)
+        response.raise_for_status()
+        report_text = response.json().get("message", {}).get("content", "").strip()
+        if not report_text:
+            raise RuntimeError("Ollama returned an empty report")
+        return {"available": True, "report_mode": "Ollama AI report", "model": model, "report": report_text, "facts_used": facts}
+    except Exception as exc:
+        reason = str(exc)
+        return {"available": False, "report_mode": "facts-only fallback", "model": model,
+            "report": build_facts_only_report(facts, reason),
+            "error": reason, "facts_used": facts}
 
 
 @app.post("/api/llm/image-review")
@@ -956,7 +1317,7 @@ def llm_image_review(file: UploadFile = File(...), user: User = Depends(current_
         raise HTTPException(413, "Image exceeds the 12 MB limit")
     if not valid_image_signature(raw, file.content_type):
         raise HTTPException(415, "The uploaded file contents do not match a supported image format")
-    model = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+    model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
     base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     prompt = ("Review this road-surface photograph for possible visible road defects. Return: "
               "(1) visible observations, (2) possible defect category from pothole, longitudinal crack, "

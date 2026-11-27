@@ -568,3 +568,151 @@ def test_frontend_api_paths_match_registered_backend_routes():
         if not any(route_matches(candidate, route) for route in registered):
             missing.append(candidate)
     assert not missing, f"Frontend calls APIs that are not registered by FastAPI: {missing}"
+
+
+def test_utility_geojson_layer_upload_map_visibility_and_delete():
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        geojson = b'{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Water main A","diameter_mm":250},"geometry":{"type":"LineString","coordinates":[[67.01,24.86],[67.02,24.87]]}}]}'
+        uploaded = client.post("/api/infrastructure-layers", headers=headers,
+            data={"name":"Demo water main", "category":"water", "color":"#1686c7"},
+            files={"file":("water-lines.geojson",geojson,"application/geo+json")})
+        assert uploaded.status_code == 200, uploaded.text
+        payload = uploaded.json()
+        assert payload["feature_count"] == 1
+        assert payload["geojson"]["features"][0]["properties"]["diameter_mm"] == 250
+        map_data_response = client.get("/api/map-data", headers=headers)
+        assert map_data_response.status_code == 200, map_data_response.text
+        map_data = map_data_response.json()
+        assert any(row["id"] == payload["id"] for row in map_data["infrastructure_layers"])
+        assert client.get("/api/infrastructure-layers", headers=headers).status_code == 200
+        assert client.get("/api/map-data").status_code == 401
+        citizen_registration = client.post("/api/auth/register", json={
+            "email":"utility-citizen@example.com", "password":"utility-citizen-pass-123", "full_name":"Utility Citizen"
+        })
+        citizen_login = client.post("/api/auth/login", json={
+            "email":"utility-citizen@example.com", "password":"utility-citizen-pass-123"
+        }).json()
+        citizen_headers = {"Authorization": f"Bearer {citizen_login['access_token']}"}
+        citizen_map = client.get("/api/map-data", headers=citizen_headers).json()
+        assert citizen_map["infrastructure_layers"] == []
+        assert client.get("/api/infrastructure-layers", headers=citizen_headers).status_code == 403
+        assert client.get("/api/root-cause", headers=citizen_headers).status_code == 403
+        bad = client.post("/api/infrastructure-layers", headers=headers,
+            data={"name":"Invalid layer", "category":"gas", "color":"#112233"},
+            files={"file":("bad.geojson",b'{"type":"FeatureCollection","features":[{"type":"Feature","geometry":null}]}',"application/json")})
+        assert bad.status_code == 400
+        deleted = client.delete(f"/api/infrastructure-layers/{payload['id']}", headers=headers)
+        assert deleted.status_code == 200
+
+
+def test_synthetic_pothole_evidence_assets_are_seeded_and_served():
+    with TestClient(app) as client:
+        response = client.get("/demo-evidence/pothole-01.svg")
+        assert response.status_code == 200
+        assert "SYNTHETIC" in response.text
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        reports = client.get("/api/citizen/reports", headers=headers).json()
+        demo_with_photo = [row for row in reports if row.get("is_simulated") and row.get("photo_url")]
+        assert len(demo_with_photo) >= 1
+        demo_examples = [row for row in reports if row.get("description", "").startswith("DEMO PHOTO EVIDENCE")]
+        assert len(demo_examples) >= 4
+        assert all(row["photo_url"].startswith("/demo-evidence/") for row in demo_examples)
+
+
+def test_weather_and_detailed_ai_report_include_weather_context(monkeypatch):
+    import app.main as main
+    class FakeResponse:
+        def __init__(self, payload): self.payload = payload
+        def raise_for_status(self): return None
+        def json(self): return self.payload
+    def fake_get(url, params=None, timeout=None):
+        if "archive-api.open-meteo.com" in url:
+            return FakeResponse({"daily":{"time":["2026-11-20","2026-11-21"],"temperature_2m_mean":[28,29],"precipitation_sum":[0,2]}})
+        if url.endswith("/api/tags"):
+            return FakeResponse({"models":[{"name":"qwen3.5:4b"}]})
+        return FakeResponse({"timezone":"Asia/Karachi","current":{"temperature_2m":30,"relative_humidity_2m":65},
+            "current_units":{"temperature_2m":"°C"},"daily":{"time":["2026-11-27"],"temperature_2m_max":[33],"temperature_2m_min":[24],"precipitation_sum":[0]}})
+    def fake_post(url, json=None, timeout=None):
+        return FakeResponse({"message":{"content":"Road report with recent weather context."}})
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    monkeypatch.setattr(main.requests, "post", fake_post)
+    monkeypatch.setattr(main, "fetch_weather_context", lambda lat, lon, days=7: {"source":"Open-Meteo","current":{"temperature_2m":30},"history":{"average_temperature_c":28.5,"total_precipitation_mm":2},"forecast":{"temperature_2m_max":[33]}})
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3.5:4b")
+    with TestClient(app) as client:
+        weather = client.get("/api/weather")
+        assert weather.status_code == 200, weather.text
+        assert weather.json()["source"] == "Open-Meteo"
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"}).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        report = client.post("/api/llm/report", headers=headers)
+        assert report.status_code == 200, report.text
+        assert report.json()["available"] is True
+        assert report.json()["facts_used"]["weather_context"]["history"]["average_temperature_c"] == 28.5
+        status = client.get("/api/llm/status")
+        assert status.status_code == 200
+        assert status.json()["model"] == "qwen3.5:4b"
+        assert status.json()["configured"] is True
+        root_cause = client.get("/api/root-cause", headers=headers)
+        assert root_cause.status_code == 200
+        assert "Open-Meteo" in root_cause.json()["possible_factors"][0]["evidence"]
+
+
+def test_ai_report_returns_clear_facts_only_fallback_when_ollama_is_offline(monkeypatch):
+    import app.main as main
+    def offline_get(*args, **kwargs):
+        raise RuntimeError("connection refused: Ollama unavailable")
+    monkeypatch.setattr(main.requests, "get", offline_get)
+    monkeypatch.setattr(main, "fetch_weather_context", lambda lat, lon, days=7: {
+        "source":"Open-Meteo", "current":{"temperature_2m":31, "relative_humidity_2m":66},
+        "history":{"average_temperature_c":29.0,"total_precipitation_mm":4.2,"days_with_rain":1,
+                   "start_date":"2026-11-20","end_date":"2026-11-26","note":"Historical estimate."},
+        "forecast_summary":{"days":7,"average_temperature_c":30.0,"total_precipitation_mm":6.0,"days_with_rain":2}
+    })
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3.5:4b")
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        response = client.post("/api/llm/report", headers=headers)
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["available"] is False
+        assert payload["report_mode"] == "facts-only fallback"
+        assert "AUTOMATED FACTS REPORT" in payload["report"]
+        assert "29.0 °C" in payload["report"]
+        assert "not an AI-generated interpretation" in payload["report"]
+
+
+
+def test_weather_fetch_calculates_recent_and_forecast_averages_and_descriptions(monkeypatch):
+    import app.main as main
+    class FakeResponse:
+        def __init__(self, payload): self.payload = payload
+        def raise_for_status(self): return None
+        def json(self): return self.payload
+    def fake_get(url, params=None, timeout=None):
+        if "archive-api.open-meteo.com" in url:
+            return FakeResponse({"daily":{"time":["2026-11-25","2026-11-26"],
+                "temperature_2m_mean":[28,30],"relative_humidity_2m_mean":[60,70],
+                "precipitation_sum":[0,2]}})
+        return FakeResponse({"timezone":"Asia/Karachi",
+            "current":{"temperature_2m":31,"relative_humidity_2m":65,"weather_code":3},
+            "current_units":{"temperature_2m":"°C"},
+            "daily":{"time":["2026-11-27","2026-11-28"],"weather_code":[3,61],
+                "temperature_2m_mean":[30,32],"temperature_2m_max":[34,36],
+                "temperature_2m_min":[25,27],"relative_humidity_2m_mean":[62,68],
+                "precipitation_sum":[0,4],"wind_speed_10m_max":[18,25]}})
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    weather = main.fetch_weather_context(24.89, 67.075, 2)
+    assert weather["current"]["weather_description"] == "Overcast"
+    assert weather["history"]["average_temperature_c"] == 29.0
+    assert weather["history"]["average_relative_humidity_percent"] == 65.0
+    assert weather["forecast_summary"]["average_temperature_c"] == 31.0
+    assert weather["forecast_summary"]["average_relative_humidity_percent"] == 65.0
+    assert weather["forecast_summary"]["minimum_temperature_c"] == 25.0
+    assert weather["forecast_summary"]["maximum_temperature_c"] == 36.0
+    assert weather["forecast"]["weather_description"] == ["Overcast", "Slight rain"]

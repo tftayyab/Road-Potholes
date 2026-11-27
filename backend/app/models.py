@@ -168,3 +168,17 @@ class NetworkSnapshot(Base):
     source: Mapped[str] = mapped_column(String(40), default="OpenStreetMap")
     payload: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class InfrastructureLayer(Base):
+    """User-uploaded utility / infrastructure GeoJSON overlays for the map."""
+    __tablename__ = "infrastructure_layers"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(140), index=True)
+    category: Mapped[str] = mapped_column(String(60), default="custom")
+    color: Mapped[str] = mapped_column(String(20), default="#2563eb")
+    geojson: Mapped[dict] = mapped_column(JSON)
+    source_filename: Mapped[str] = mapped_column(String(255), default="uploaded.geojson")
+    feature_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[str] = mapped_column(String(180), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

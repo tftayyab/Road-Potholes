@@ -1,0 +1,7 @@
+{
+  "type": "FeatureCollection",
+  "name": "DEMO_GAS_PIPELINE_KARACHI",
+  "features": [
+    {"type":"Feature","properties":{"name":"DEMO gas trunk line","asset_id":"DEMO-G-001","diameter_mm":200,"pressure_class":"illustrative","source":"synthetic sample"},"geometry":{"type":"LineString","coordinates":[[67.0260,24.8790],[67.0310,24.8820],[67.0360,24.8850],[67.0410,24.8880]]}},
+    {"type":"Feature","properties":{"name":"DEMO gas service branch","asset_id":"DEMO-G-002","diameter_mm":80,"pressure_class":"illustrative","source":"synthetic sample"},"geometry":{"type":"LineString","coordinates":[[67.0360,24.8850],[67.0390,24.8890],[67.0430,24.8920]]}}
+  ]}

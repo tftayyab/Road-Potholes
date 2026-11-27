@@ -6,11 +6,11 @@ A free-first, extensible prototype for road-condition monitoring, motorcycle sur
 
 ## What is included
 
-- **React + Vite dashboard:** responsive navigation, KPI cards, interactive Leaflet map, layer toggles, road detail drawer, road register, defect management, motorcycle fleet, saved vibration-window event history, citizen portal, repair history, Ignore System, survey-coverage dashboard, transparent maintenance outlook, analytics/CSV export, root-cause evidence register, image lab, Ollama copilot and settings.
-- **FastAPI backend:** authentication, role checks, input validation, database persistence, REST API, telemetry ingestion, window-based vibration classification with stored GPS-linked event records, CSV reporting, private citizen-photo uploads, an administrative audit trail, local model integration and optional computer-vision inference.
+- **React + Vite dashboard:** responsive operations workspace plus a true edge-to-edge full-screen Leaflet map, explanatory map legend, clickable road / defect / utility details, independent road and defect filters, user-uploaded GeoJSON infrastructure layers, weather chip, road register, defect management, motorcycle fleet, citizen portal, repair history, Ignore System, survey coverage, maintenance outlook, analytics/CSV export, image lab, Ollama copilot and settings.
+- **FastAPI backend:** authentication, role checks, input validation, database persistence, REST API, telemetry ingestion, window-based vibration classification with stored GPS-linked event records, CSV reporting, private citizen-photo uploads, administrative audit trail, free Open-Meteo weather context, GeoJSON infrastructure-layer storage, local model integration and optional computer-vision inference.
 - **Database:** SQLite by default; PostgreSQL supported through `DATABASE_URL` (PostGIS-compatible PostgreSQL can be used if desired). Tables are created on startup. Imported OSM graph snapshots are also stored in the database, so a persistent PostgreSQL database can restore the network after a Colab runtime restart.
 - **Routing:** NetworkX graph algorithms, teaching expansion traces, multi-stop inspection planning and optional OpenStreetMap road graph import through OSMnx.
-- **Ollama:** grounded text reports plus optional vision-language road-photo review using a vision-capable model such as `qwen3.5:4b`.
+- **Ollama:** grounded plain-English executive reports plus optional vision-language road-photo review. The Colab launcher has an official-install fallback, server health checks, model pull, and a real test prompt before declaring AI ready.
 - **Optional YOLO adapter:** accepts a compatible trained road-damage model. No model weights are bundled in this ZIP. The Colab launcher can optionally fetch a pretrained checkpoint from the external [RDD-YOLO GitHub project](https://github.com/ethical0101/RDD-YOLO), install its inference dependency, and configure the adapter. AI detections can be overlaid on the uploaded image and optionally saved as **Needs review** defect records when explicit GPS coordinates are supplied; they are never auto-verified.
 
 ## Quick start — Windows 10/11
@@ -128,7 +128,7 @@ Search the backend for these exact comments. The frontend contains a concept exp
 5. `=== UNIVERSITY CONCEPT 5: STATE-SPACE REPRESENTATION ===` — `backend/app/graph.py`
    - Nodes are junction states; edges are road actions carrying distance, risk, condition and cost.
 
-For model training setup, see [`docs/AI_MODEL_SETUP.md`](docs/AI_MODEL_SETUP.md). For the university explanation and a step-by-step demo plan, see [`docs/UNIVERSITY_DEMO.md`](docs/UNIVERSITY_DEMO.md). Operating limits and roles are documented in [`docs/OPERATIONS_AND_LIMITS.md`](docs/OPERATIONS_AND_LIMITS.md).
+For the map, weather, utility layers and plain-English reporting guide, see [`docs/MAP_WEATHER_AI_REPORT_GUIDE.md`](docs/MAP_WEATHER_AI_REPORT_GUIDE.md). For model training setup, see [`docs/AI_MODEL_SETUP.md`](docs/AI_MODEL_SETUP.md). For the university explanation and a step-by-step demo plan, see [`docs/UNIVERSITY_DEMO.md`](docs/UNIVERSITY_DEMO.md). Operating limits and roles are documented in [`docs/OPERATIONS_AND_LIMITS.md`](docs/OPERATIONS_AND_LIMITS.md).
 
 `POST /api/route/inspection-plan` orders selected inspection targets by priority and connects each leg with A*. It is a heuristic multi-stop plan, not a globally optimal travelling-salesperson solution.
 
@@ -211,3 +211,16 @@ This is an extensive working prototype, not a certified municipal system. Before
 
 ## Window-based Vibration AI
 A new window-analysis endpoint and Random Forest training pipeline are included. See `docs/VIBRATION_AI.md` for the API, CSV format, training command, and important validation limitations. The system does **not** ship a trained Karachi pothole vibration classifier; until a model is trained, the API returns a clearly marked heuristic event flag rather than pretending to identify potholes.
+
+### Full-screen map, weather and utility networks
+
+Open **Live road map** from the sidebar. The dedicated map fills the browser window; press the Home icon in the top-right to return. The legend explains green / yellow / orange / red / grey road lines, red defect markers, dark junction dots and the bright-green route line. Road condition, defect status and defect type filters are independent. Click a feature for its details.
+
+Open **Utility map layers** to add water, gas, drainage, sewer, power or telecom map data. Upload GeoJSON in WGS84 / EPSG:4326. QGIS can export shapefiles to GeoJSON. The layer is stored in the configured database and can be shown/hidden separately.
+
+Weather context comes from Open-Meteo without an API key. It includes current values, a recent historical summary and the seven-day forecast; attribution is shown in the UI. Historical values are reanalysis estimates and forecast values are model output, not measurements at an individual road.
+
+The seeded pothole images are four synthetic vector illustrations marked as demo evidence. They are not real photos.
+
+
+Sample GeoJSON utility layers are included in `examples/utility-layers/`. They are synthetic examples for testing the upload screen only.

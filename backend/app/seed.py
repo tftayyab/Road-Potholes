@@ -49,6 +49,7 @@ def seed_database(db: Session):
                 confidence=round(.60 + (i % 4)*.08, 2), source="sensor-supported", status="Needs review",
                 latitude=road.latitude + random.uniform(-.0007,.0007), longitude=road.longitude + random.uniform(-.0007,.0007),
                 description="Synthetic demonstration record. Field verification is required.", simulated=True,
+                image_url=(f"/demo-evidence/pothole-{(i % 4) + 1:02d}.svg" if types[i % len(types)] == "Pothole" else None),
                 created_at=datetime.now(timezone.utc)-timedelta(days=i*2)))
     if db.query(Device).count() == 0:
         db.add_all([
@@ -59,7 +60,26 @@ def seed_database(db: Session):
     if db.query(CitizenReport).count() == 0 and demo_roads:
         road = demo_roads[0]
         db.add(CitizenReport(defect_type="Pothole", description="Demonstration citizen report; verify in field.",
-            latitude=road.latitude, longitude=road.longitude, status="Submitted", is_simulated=True))
+            latitude=road.latitude, longitude=road.longitude, status="Submitted", is_simulated=True,
+            photo_url="/demo-evidence/pothole-01.svg"))
+    # Attach clearly labelled synthetic evidence illustrations to demo pothole records.
+    # These SVGs are generated in-code and are NOT real street photographs.
+    demo_potholes = db.query(Defect).filter(Defect.simulated.is_(True), Defect.defect_type == "Pothole").all()
+    for index, defect in enumerate(demo_potholes):
+        if not defect.image_url:
+            defect.image_url = f"/demo-evidence/pothole-{(index % 4) + 1:02d}.svg"
+    demo_reports = db.query(CitizenReport).filter(CitizenReport.is_simulated.is_(True)).order_by(CitizenReport.id).all()
+    for index, report in enumerate(demo_reports):
+        if report.defect_type.lower() == "pothole" and not report.photo_url:
+            report.photo_url = f"/demo-evidence/pothole-{(index % 4) + 1:02d}.svg"
+    existing_demo_photo_reports = [r for r in demo_reports if r.description.startswith("DEMO PHOTO EVIDENCE")]
+    if demo_roads:
+        for i in range(len(existing_demo_photo_reports), 4):
+            road = demo_roads[i % len(demo_roads)]
+            db.add(CitizenReport(defect_type="Pothole",
+                description=f"DEMO PHOTO EVIDENCE {i+1}: Synthetic sample showing a pothole report with attached illustrative evidence. This is not a real resident report or real street photograph; field verification is required.",
+                latitude=road.latitude + (i * 0.00012), longitude=road.longitude - (i * 0.00010),
+                photo_url=f"/demo-evidence/pothole-{(i % 4) + 1:02d}.svg", status="Submitted", is_simulated=True))
     if db.query(Repair).count() == 0 and demo_roads:
         road = next((r for r in demo_roads if r.status in ("Good", "Fair")), demo_roads[0])
         db.add(Repair(road_id=road.id, repair_type="Patch repair", department="Demo Works Department",

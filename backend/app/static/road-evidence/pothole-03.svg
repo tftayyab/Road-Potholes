@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 520" role="img" aria-labelledby="title desc">
+<title id="title">Synthetic pothole evidence illustration 3</title><desc id="desc">Computer-generated vector illustration for a demonstration record, not a real road photograph.</desc>
+<defs><linearGradient id="road" x2="0" y2="1"><stop stop-color="#555b5e"/><stop offset="1" stop-color="#292e32"/></linearGradient><radialGradient id="pit"><stop stop-color="#050708"/><stop offset=".65" stop-color="#0c1114"/><stop offset="1" stop-color="#4e5557"/></radialGradient><filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".72" numOctaves="3" seed="6"/><feColorMatrix values=".45 0 0 0 .2 .45 0 0 0 .2 .45 0 0 0 .2 0 0 0 .18 0"/></filter></defs>
+<rect width="900" height="520" fill="#c7c3b8"/><path d="M0 70 Q210 35 450 75 T900 68 L900 520 L0 520Z" fill="url(#road)"/><path d="M0 70 Q210 35 450 75 T900 68 L900 520 L0 520Z" filter="url(#grain)" opacity=".38"/>
+<path d="M35 0 L0 520 M835 0 L900 520" stroke="#e2d9bd" stroke-width="9" opacity=".38"/>
+<path d="M0 410 L210 366 M630 146 L900 105" stroke="#ddd2b4" stroke-width="7" stroke-dasharray="36 22" opacity=".6"/>
+<path d="M292 239 L316 200 L353 188 L395 205 L414 241 L395 278 L355 296 L312 282 Z" fill="#676c6b" stroke="#161b1d" stroke-width="12" transform="translate(0 10) scale(1.5 .95)"/>
+<path d="M311 236 L330 212 L359 204 L390 224 L395 249 L371 275 L340 279 L319 260 Z" fill="url(#pit)" stroke="#070a0c" stroke-width="13" transform="translate(0 10) scale(1.5 .95)"/>
+<path d="M176 340 l28 -13 14 8 -24 18z M544 160 l22 -12 15 6 -18 15z M700 410 l24 -10 16 8 -23 15z" fill="#999b91" opacity=".7"/>
+<g fill="#171c20" opacity=".55"><circle cx="95" cy="120" r="3"/><circle cx="170" cy="440" r="4"/><circle cx="520" cy="380" r="3"/><circle cx="760" cy="290" r="4"/><circle cx="650" cy="80" r="3"/><circle cx="430" cy="130" r="4"/><circle cx="830" cy="455" r="3"/><circle cx="120" cy="280" r="3"/><circle cx="480" cy="465" r="2"/></g>
+<rect x="18" y="18" width="272" height="38" rx="7" fill="#0e202b" opacity=".88"/><text x="34" y="43" fill="#fff" font-size="17" font-family="Arial,sans-serif" font-weight="700">DEMO EVIDENCE • SYNTHETIC</text>
+</svg>

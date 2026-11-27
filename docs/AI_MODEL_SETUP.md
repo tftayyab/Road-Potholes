@@ -11,7 +11,19 @@ ollama serve
 ollama pull qwen3.5:4b
 ```
 
-Then set `OLLAMA_BASE_URL` and `OLLAMA_MODEL` in `backend/.env`.
+Then set `OLLAMA_BASE_URL` and `OLLAMA_MODEL` in `backend/.env`. Qwen3.5 model variants available in the Ollama library are vision-capable (text + image); choose a size that leaves VRAM for the context window and operating system.
+
+### Google Colab installer recovery
+
+Colab is a container-like runtime and may not have a normal `systemd` service manager. The official install script can therefore return a non-zero exit code even when the runtime itself is otherwise usable. The launcher now:
+
+1. Downloads and runs the official installer.
+2. If it exits unsuccessfully, downloads the official Linux `.tar.zst` package and extracts it manually (including a `zstd` command fallback if the system `tar` cannot read zstd archives).
+3. Checks `ollama --version`, starts `ollama serve` in the background, and polls `http://127.0.0.1:11434/api/tags`.
+4. Pulls the selected Qwen3.5 model, checks that its tag appears in `/api/tags`, and sends a real test prompt to `/api/chat` before marking AI as ready.
+5. Tries smaller Qwen3.5 vision models if the selected model cannot be pulled or loaded.
+
+Diagnostics are written to `/content/ollama-install.log` and `/content/ollama-server.log`. If the installer fails again, open those files in Colab and inspect the last error. The app will still launch without Ollama, but the copilot will show the service as unavailable rather than claiming that it is ready.
 
 ## Reuse an existing road-damage model
 
