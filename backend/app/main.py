@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, inspect, text
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
-from .db import Base, engine, get_db, SessionLocal
+from .db import Base, engine, get_db, SessionLocal, IS_MONGODB, initialize_mongodb
 from .models import User, RoadSegment, Defect, SensorObservation, SensorWindowEvent, CitizenReport, Repair, IgnoreRule, Device, AuditLog, NetworkSnapshot, InfrastructureLayer
 from .security import hash_password, verify_password, create_token, current_user, optional_current_user, require_roles
 from .graph import G, ALGORITHMS, calculate_route, graph_payload, import_osm_karachi, load_graph_cache, load_graph_payload
@@ -33,7 +33,9 @@ from .seed import seed_database
 from .vibration_ml import predict_window
 
 def ensure_schema_extensions():
-    """Small forward-only migration for databases created by early prototype versions."""
+    """Small forward-only migration for legacy SQL databases."""
+    if IS_MONGODB:
+        return
     inspector = inspect(engine)
     if "citizen_reports" in inspector.get_table_names():
         columns = {column["name"] for column in inspector.get_columns("citizen_reports")}
@@ -44,8 +46,11 @@ def ensure_schema_extensions():
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    ensure_schema_extensions()
+    if IS_MONGODB:
+        initialize_mongodb()
+    else:
+        Base.metadata.create_all(bind=engine)
+        ensure_schema_extensions()
     load_graph_cache()
     with SessionLocal() as db:
         # The managed database keeps an imported OSM network available after a Colab VM restarts.
@@ -77,6 +82,9 @@ app.mount("/demo-utility-layers", StaticFiles(directory=str(DEMO_UTILITY_DIR)), 
 class LoginIn(BaseModel):
     email: str
     password: str
+
+class AskAIIn(BaseModel):
+    question: str = Field(min_length=2, max_length=4000)
 
 class RegisterIn(BaseModel):
     email: str
@@ -285,14 +293,14 @@ def sync_road_score(road: RoadSegment, db: Session):
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
     return {"ok": True, "service": "Smart Road Intelligence API", "version": app.version,
-            "database": "connected", "graph_nodes": G.number_of_nodes(), "graph_edges": G.number_of_edges(),
+            "database": "MongoDB" if IS_MONGODB else "SQL test compatibility", "graph_nodes": G.number_of_nodes(), "graph_edges": G.number_of_edges(),
             "graph_source": graph_payload().get("source"), "road_records": db.query(RoadSegment).count()}
 
 
 @app.post("/api/auth/login")
 def login(payload: LoginIn, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
-    user = db.query(User).filter(func.lower(User.email) == email).first()
+    user = db.query(User).filter(User.email == email).first()
     if not user or not user.active or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Email or password is incorrect")
     write_audit(db, user, "auth.login", "user", user.id, {"role": user.role})
@@ -501,9 +509,9 @@ def ingest_sensor(payload: SensorIn, db: Session = Depends(get_db), user: User =
     strength, classification = classify_vibration(payload.ax, payload.ay, payload.az, payload.speed_kmh)
     existing_devices = 0
     if road:
-        existing_devices = db.query(func.count(func.distinct(SensorObservation.device_id))).filter(SensorObservation.road_id == road.id).scalar() or 0
-        already_seen = db.query(SensorObservation.id).filter(SensorObservation.road_id == road.id,
-                        SensorObservation.device_id == payload.device_id).first() is not None
+        road_observations = db.query(SensorObservation).filter(SensorObservation.road_id == road.id).all()
+        existing_devices = len({item.device_id for item in road_observations})
+        already_seen = any(item.device_id == payload.device_id for item in road_observations)
         device_observations = existing_devices if already_seen else existing_devices + 1
     else:
         device_observations = 1
@@ -1196,11 +1204,12 @@ def llm_status():
 def _ollama_chat_text(messages: list[dict], *, model: str | None = None, images: list[str] | None = None,
                       num_ctx: int = 8192, num_predict: int = 1600, timeout: int = 300,
                       allow_fallback: bool = True) -> tuple[str, str]:
-    """Run a real non-streaming Ollama chat request and return (model, final_text).
+    """Generate a final user-facing answer with Ollama.
 
-    Qwen thinking is disabled with the top-level `think` field. Reasoning-only output is
-    never shown to users as if it were an answer. If the selected model fails, installed
-    smaller Qwen vision-language models can be used as a controlled fallback.
+    Qwen exposes reasoning and final content in separate response fields. The helper
+    explicitly disables thinking, reads the documented chat content field, and retries
+    through /api/generate if an Ollama build returns no final chat content. It never
+    returns the model's private reasoning field as the answer.
     """
     if not ollama_is_enabled():
         raise RuntimeError("OLLAMA_ENABLED is off; the Colab launcher did not mark Ollama ready")
@@ -1228,34 +1237,80 @@ def _ollama_chat_text(messages: list[dict], *, model: str | None = None, images:
     if not candidates:
         raise RuntimeError("No configured or fallback Ollama model is installed. Installed models: " + ", ".join(installed_names or ["none"]))
 
+    # Build a faithful fallback prompt for /api/generate. Ollama's generate API
+    # supports a separate system prompt and image input as well as chat does.
+    system_parts = [str(item.get("content") or "") for item in messages if item.get("role") == "system"]
+    conversation_parts = []
+    for item in messages:
+        role = str(item.get("role") or "user").upper()
+        if role == "SYSTEM":
+            continue
+        content = str(item.get("content") or "")
+        conversation_parts.append(f"{role}:\n{content}")
+    fallback_prompt = "\n\n".join(conversation_parts).strip() or "USER:\nReply with READY."
+    fallback_system = "\n\n".join(part for part in system_parts if part.strip())
+
+    contexts = {}
+    chat_failures = {}
     for index, candidate in enumerate(candidates):
-        # The smaller backup model uses a smaller context to reduce T4 memory pressure.
+        # Small fallback models use less context to reduce Colab GPU-memory pressure.
         context = max(2048, min(int(num_ctx), 8192 if index == 0 else 4096))
         prediction = max(128, min(int(num_predict), 1800 if index == 0 else 1200))
+        options = {"num_ctx": context, "num_predict": prediction,
+                   "temperature": 0.2, "top_p": 0.85}
+        contexts[candidate] = options
         message = dict(messages[-1]) if messages else {"role": "user", "content": "Reply with READY."}
         if images:
             message["images"] = images
-        payload = {
+        chat_payload = {
             "model": candidate,
             "stream": False,
             "think": False,
             "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "20m"),
-            "options": {"num_ctx": context, "num_predict": prediction,
-                        "temperature": 0.2, "top_p": 0.85},
+            "options": options,
             "messages": [*messages[:-1], message] if len(messages) > 1 else [message],
         }
         try:
-            response = requests.post(base + "/api/chat", json=payload, timeout=(10, timeout))
+            response = requests.post(base + "/api/chat", json=chat_payload, timeout=(10, timeout))
             response.raise_for_status()
-            body = response.json().get("message", {})
-            answer = str(body.get("content") or "").strip()
+            result = response.json()
+            body = result.get("message") or {}
+            answer = str(body.get("content") or result.get("response") or result.get("content") or "").strip()
             if answer:
                 return candidate, answer
             thinking_chars = len(str(body.get("thinking") or ""))
-            failures.append(f"{candidate}: empty final answer (thinking field {thinking_chars} characters)")
+            chat_failures[candidate] = f"/api/chat returned empty final content (thinking={thinking_chars} chars)"
         except Exception as exc:
-            failures.append(f"{candidate}: {type(exc).__name__}: {exc}")
-    raise RuntimeError("No installed Ollama model returned a final answer. " + " | ".join(failures))
+            chat_failures[candidate] = f"/api/chat {type(exc).__name__}: {exc}"
+
+    # Only after all installed chat candidates fail, try /api/generate. This avoids
+    # wasting another inference on the primary model when an installed backup already
+    # returned a valid final answer through /api/chat.
+    for candidate in candidates:
+        try:
+            generate_payload = {
+                "model": candidate,
+                "prompt": fallback_prompt + "\n\nASSISTANT: Provide the final answer only. Do not output analysis or hidden reasoning.",
+                "stream": False,
+                "think": False,
+                "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "20m"),
+                "options": contexts[candidate],
+            }
+            if fallback_system:
+                generate_payload["system"] = fallback_system
+            if images:
+                generate_payload["images"] = images
+            recovery = requests.post(base + "/api/generate", json=generate_payload, timeout=(10, timeout))
+            recovery.raise_for_status()
+            recovered = recovery.json()
+            answer = str(recovered.get("response") or "").strip()
+            if answer:
+                return candidate, answer
+            failures.append(f"{candidate}: {chat_failures.get(candidate, 'chat failed')}; /api/generate returned empty content")
+        except Exception as exc:
+            failures.append(f"{candidate}: {chat_failures.get(candidate, 'chat failed')}; recovery {type(exc).__name__}: {exc}")
+
+    raise RuntimeError("No installed Ollama model returned final answer text. " + " | ".join(failures))
 
 
 @app.post("/api/llm/test")
@@ -1274,6 +1329,85 @@ def llm_test(user: User = Depends(current_user)):
                 "used_fallback": used_model != preferred_model, "reply": reply[:120], "message": message}
     except Exception as exc:
         raise HTTPException(503, f"Ollama is reachable only if /api/tags responds; live model generation failed: {exc}") from exc
+
+
+@app.post("/api/llm/ask")
+def llm_ask(payload: AskAIIn, db: Session = Depends(get_db),
+            user: User = Depends(require_roles("super_admin", "official", "inspector", "analyst"))):
+    """Answer a free-form question using Ollama and a compact snapshot of project records."""
+    if not ollama_is_enabled():
+        raise HTTPException(503, "Ollama is disabled. Check the Colab Ollama setup and backend logs.")
+    question = payload.question.strip()
+    if len(question) < 2:
+        raise HTTPException(422, "Enter a question containing at least two characters.")
+
+    roads = db.query(RoadSegment).all()
+    defects = db.query(Defect).all()
+    observations_count = db.query(SensorObservation).count()
+    repairs_count = db.query(Repair).count()
+    citizen_count = db.query(CitizenReport).count()
+    road_status_counts = {name: sum(1 for road in roads if road.status == name)
+                          for name in ["Good", "Fair", "Poor", "Critical", "Insufficient data"]}
+    top_roads = sorted(
+        [road for road in roads if road.observation_count >= 2 and road.status != "Insufficient data"],
+        key=lambda road: (road.condition_score, -road.observation_count),
+    )[:8]
+    recent_defects = sorted(defects, key=lambda item: item.created_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)[:12]
+    facts = {
+        "dataset_note": "Starter/demo records may be synthetic. They are not verified municipal survey data.",
+        "database": "MongoDB" if IS_MONGODB else "SQL compatibility database",
+        "dashboard": {
+            "road_segments": len(roads), "road_condition_bands": road_status_counts,
+            "defects": len(defects), "open_defects": sum(1 for item in defects if item.status not in ("Resolved", "Rejected")),
+            "sensor_observations": observations_count, "citizen_reports": citizen_count,
+            "repair_records": repairs_count,
+            "average_condition_score": round(sum(item.condition_score for item in roads if item.observation_count >= 2) /
+                max(1, sum(1 for item in roads if item.observation_count >= 2)), 1)
+                if any(item.observation_count >= 2 for item in roads) else None,
+        },
+        "lowest_condition_assessed_roads": [
+            {"id": road.id, "name": road.name, "condition_score": road.condition_score,
+             "status": road.status, "observations": road.observation_count}
+            for road in top_roads
+        ],
+        "recent_defects": [
+            {"id": item.id, "type": item.defect_type, "severity_1_to_5": item.severity,
+             "status": item.status, "road_id": item.road_id, "simulated": item.simulated,
+             "description": (item.description or "")[:180]}
+            for item in recent_defects
+        ],
+        "limitations": [
+            "A citizen report or AI detection is not automatically a verified defect.",
+            "The project does not contain measured traffic counts or axle-load data unless separately supplied.",
+            "Nearby rainfall or utility lines do not prove the cause of a pothole.",
+            "Synthetic records must be labelled as demonstration data.",
+        ],
+    }
+    system_prompt = (
+        "You are RoadIntel AI, a helpful assistant for the Smart Road Intelligence project. "
+        "Answer the user's actual question directly and clearly; do not produce a generic executive report unless requested. "
+        "For questions about current project records, use the supplied context and never invent missing values. "
+        "Clearly distinguish stored project facts, synthetic/demo data, and general technical knowledge. "
+        "For general questions about programming, databases, AI, road engineering concepts or algorithms, answer normally. "
+        "If the context cannot answer a project-specific question, say what record or integration is missing. "
+        "Use concise Markdown, explain technical terms in simple language, and do not claim to have queried external services."
+    )
+    user_prompt = (
+        f"PROJECT CONTEXT (JSON):\n{json.dumps(facts, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"USER QUESTION: {question}\n\nAnswer the question above."
+    )
+    try:
+        used_model, answer = _ollama_chat_text(
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            model=os.getenv("OLLAMA_MODEL") or "qwen3.5:4b",
+            num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "8192")),
+            num_predict=1000, timeout=300, allow_fallback=True,
+        )
+        return {"available": True, "answer": answer, "model": used_model,
+                "context_used": True, "question": question}
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        raise HTTPException(503, f"Ollama could not generate an answer for this question. {detail}") from exc
 
 
 def build_facts_only_report(facts: dict, reason: str = "") -> str:

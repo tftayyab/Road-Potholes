@@ -3,7 +3,7 @@
 1. Upload the complete project contents to your GitHub repository root (or make the repository private and provide a GitHub token when asked).
 2. In Google Colab, select **Runtime → Change runtime type → GPU** when one is available.
 3. Copy the entire `colab_launcher.py` file into a single Colab code cell and run it.
-4. Enter the GitHub repository URL and optional branch name. The cell asks whether to fetch a pretrained road-damage checkpoint from the public RDD-YOLO GitHub repository (you can answer `n` to skip it). Then enter an optional GitHub token, optional online PostgreSQL URL and a strong administrator password. The token, database URL and password are requested with hidden input.
+4. Enter the GitHub repository URL and optional branch name. The cell asks whether to fetch a pretrained road-damage checkpoint from the public RDD-YOLO GitHub repository (you can answer `n` to skip it). Then enter an optional GitHub token, MongoDB connection URI and database name and a strong administrator password. The token, database URL and password are requested with hidden input.
 5. The cell clones/pulls your app, checks free GPU VRAM, selects a vision-capable Qwen3.5 model, installs Ollama, and optionally downloads an RDD-YOLO checkpoint plus its inference dependency. It verifies Node.js 20+ and npm before dependency installation, starts FastAPI, builds the optimized Vite frontend, verifies that `frontend/dist/index.html` exists, serves only a successful production build, and creates temporary Cloudflare Quick Tunnels. A frontend build failure now stops the dashboard launch with the Vite error visible instead of publishing a broken page.
 
 **Important after updating the project:** replace the old files in your GitHub repository (`https://github.com/tftayyab/Road-Potholes.git`) with the complete contents of the latest project ZIP and push the commit. The Colab cell clones the GitHub repository; it does not automatically read a ZIP left on your computer. Then rerun the updated notebook. The new launcher tries the normal Ollama installer, falls back to the official Linux archive if the installer fails, starts `ollama serve`, downloads a model and tests a real reply. Diagnostics are saved to `/content/ollama-install.log` and `/content/ollama-server.log`.
@@ -31,9 +31,10 @@ YOLO predictions can be saved from Image Lab to the defect review queue only whe
 
 ## Database and uploads
 
-- Accepted PostgreSQL URL formats include `postgresql://`, `postgres://` and `postgresql+psycopg://`. Press Enter at the database prompt to use SQLite stored in `/content/sri-data/smartroad.db`. It survives cell reruns in the same live runtime but disappears when that Colab VM is deleted.
-- Enter a PostgreSQL connection URL for persistent database records. A PostgreSQL driver is installed from `backend/requirements.txt`. Use a managed database with TLS and backups. PostgreSQL URL prefixes `postgresql://`, `postgres://` and `postgresql+psycopg://` are accepted.
-- Uploaded citizen road photos are stored in `/content/sri-data/uploads` during the Colab session. They are **not** stored inside PostgreSQL and are lost when the Colab VM is deleted. For persistent photo storage, configure a durable private object-storage integration; do not assume the database URL also stores image files.
+- The Colab launcher requires a MongoDB URI beginning with `mongodb://` or `mongodb+srv://`; MongoDB Atlas is recommended. It also asks for the database name, defaulting to `smartroad_intelligence`. There is no SQLite fallback in the Colab launcher.
+- A MongoDB server bound only to `localhost` on your own computer is not reachable from Colab. Use an Atlas cluster or another MongoDB host that accepts connections from the Colab runtime. For Atlas, create a database user, configure the cluster network access list, and percent-encode special characters in the username/password portion of the URI.
+- The sample roads, defects, users, sensor readings, repairs, reports and utility layers are seeded into MongoDB collections. They are synthetic demonstration records, not verified municipal observations. Existing non-demo records are preserved by the startup seeder.
+- Uploaded citizen road photos are stored in `/content/sri-data/uploads` during the Colab session. They are **not** stored inside MongoDB and are lost when the Colab VM is deleted. For persistent photo storage, configure durable private object storage; the MongoDB URI does not store image files automatically.
 
 ## Security and access
 
@@ -44,10 +45,10 @@ The cell asks for a new admin password, generates a temporary JWT signing secret
 1. Open the same Colab notebook and select a GPU runtime if available.
 2. Run the same cell again.
 3. Enter the same GitHub repository URL and branch.
-4. Re-enter the PostgreSQL URL and a new administrator password.
+4. Re-enter the MongoDB URI and a new administrator password.
 5. Open the newly printed dashboard URL.
 
-The GitHub repository stores the application code. An external PostgreSQL database stores database records. The Colab VM stores temporary uploaded files, cached OSM graph data and Ollama model files. Keep the runtime running while using the app.
+The GitHub repository stores the application code. An external MongoDB database stores database records. The Colab VM stores temporary uploaded files, cached OSM graph data and Ollama model files. Keep the runtime running while using the app.
 
 ## New map, weather and utility-map features
 
@@ -81,14 +82,14 @@ Qwen3.5 is a thinking-capable Ollama model. Native `/api/chat` requests set the 
 
 The current Colab launcher builds the UI with a relative API base and serves the SPA, API and demo evidence from the same FastAPI process. It uses one Cloudflare Quick Tunnel, then checks the public URL response before displaying a successful dashboard link. This replaces the earlier two-tunnel setup, where a local frontend smoke test could pass even though the public UI tunnel had not been verified.
 
-Qwen3.5 is a thinking-capable model. The launcher and backend use the top-level `think: false` field on Ollama native `/api/chat` requests so the final response is placed in `message.content`. A model is enabled in the application only after the launcher receives a non-empty test answer.
+Qwen3.5 is a thinking-capable model. The backend requests final-only output with `think: false`, reads `message.content`, and never mistakes private reasoning text for the user-facing answer. When a chat request returns no final content, it retries with installed backup models and the Ollama `/api/generate` endpoint (preserving the system prompt and image payload when relevant). A model is enabled in the application only after the backend receives a non-empty test answer.
 
 
 ## Single-origin deployment and model response verification
 
 The current Colab launcher builds the UI with a relative API base and serves the SPA, API and demo evidence from the same FastAPI process. It uses one Cloudflare Quick Tunnel, then checks the public URL response before displaying a successful dashboard link. This replaces the earlier two-tunnel setup, where a local frontend smoke test could pass even though the public UI tunnel had not been verified.
 
-Qwen3.5 is a thinking-capable model. The launcher and backend use the top-level `think: false` field on Ollama native `/api/chat` requests so the final response is placed in `message.content`. A model is enabled in the application only after the launcher receives a non-empty test answer.
+Qwen3.5 is a thinking-capable model. The backend requests final-only output with `think: false`, reads `message.content`, and never mistakes private reasoning text for the user-facing answer. When a chat request returns no final content, it retries with installed backup models and the Ollama `/api/generate` endpoint (preserving the system prompt and image payload when relevant). A model is enabled in the application only after the backend receives a non-empty test answer.
 
 
 ### Ollama live-generation verification
@@ -101,3 +102,12 @@ Diagnostic logs: `/content/ollama-install.log`, `/content/ollama-server.log`, an
 ## Report jobs and synthetic evidence compatibility
 
 Area, route and overall executive reports are started as background jobs. The browser polls the authenticated job status endpoint, so long local-model responses do not have to hold one Cloudflare HTTP request open. The report panel displays progress and shows the server error if a job fails. Synthetic SVG evidence is served at both `/demo-evidence/...` and the legacy `/api/demo-evidence/...` path.
+
+
+## MongoDB collections and local development
+
+The backend stores the same project data in MongoDB collections: `users`, `road_segments`, `defects`, `sensor_observations`, `sensor_window_events`, `citizen_reports`, `repairs`, `ignore_rules`, `devices`, `audit_logs`, `network_snapshots` and `infrastructure_layers`. The seed routine inserts the starter sample data into these collections and avoids overwriting existing real records. For local development, run MongoDB Community Server and configure `MONGODB_URI=mongodb://localhost:27017` plus `MONGODB_DATABASE=smartroad_intelligence` in `backend/.env`. In Colab, enter a MongoDB Atlas URI or another MongoDB service that is publicly reachable from the Colab runtime.
+
+## Free-form Ollama questions
+
+The AI Copilot has an **Ask RoadIntel AI** panel for custom questions. The `/api/llm/ask` endpoint combines the user's question with a compact current-data snapshot and uses the same Ollama generation helper as reports and vision review. It first checks `/api/chat` final content; if an Ollama build returns reasoning without a final answer, it tries installed backup models and then `/api/generate`, retaining both the system instructions and optional image input. The backend-to-Ollama test runs through FastAPI after the server starts, not only against Ollama's tags endpoint.

@@ -505,6 +505,10 @@ function ReportReader({text}) {
 
 function AICopilot({onNotify,roads=[],onRoadSelect}) {
   const [report,setReport]=useState('');
+  const [question,setQuestion]=useState('');
+  const [answer,setAnswer]=useState('');
+  const [answerModel,setAnswerModel]=useState('');
+  const [askBusy,setAskBusy]=useState(false);
   const [reportMode,setReportMode]=useState('');
   const [busy,setBusy]=useState(false);
   const [status,setStatus]=useState(null);
@@ -535,6 +539,17 @@ function AICopilot({onNotify,roads=[],onRoadSelect}) {
     finally{setTestBusy(false);refreshStatus();}
   }
   function toggleRoad(id){setSelectedRoadIds(prev=>prev.includes(id)?prev.filter(x=>x!==id):[...prev,id]);}
+  async function askRoadIntel(){
+    const prompt=question.trim();
+    if(!prompt){onNotify('Enter a question for RoadIntel AI.',true);return;}
+    setAskBusy(true);setAnswer('');setAnswerModel('');
+    try{
+      const result=await api('/llm/ask',{method:'POST',body:JSON.stringify({question:prompt})});
+      setAnswer(result.answer||'The model returned an empty answer.');
+      setAnswerModel(result.model||'Ollama');
+    }catch(e){setAnswer(`The AI request failed: ${e.message}`);setAnswerModel('Request error');onNotify(e.message,true);}
+    finally{setAskBusy(false);}
+  }
   async function generate(){
     if(scopeMode==='selected'&&!selectedRoadIds.length){onNotify('Select at least one road segment for an area report.',true);return;}
     setBusy(true);
@@ -555,6 +570,12 @@ function AICopilot({onNotify,roads=[],onRoadSelect}) {
     <section className="copilot-hero">
       <div className="copilot-hero-copy"><div className="copilot-kicker"><Sparkles size={14}/> ROAD INTELLIGENCE STUDIO <span>LOCAL AI</span></div><h1>Make road data<br/><em>make sense.</em></h1><p>Turn inspections, defects, repairs and weather records into a clear briefing for decisions. Select the area, check the evidence, then generate your report.</p><div className="copilot-promise"><span><Shield size={14}/> Private local model</span><span><Database size={14}/> Grounded in project records</span><span><FileText size={14}/> Plain-language reports</span></div></div>
       <div className="copilot-hero-side"><div className="copilot-model-pill"><i className={status?.configured?'is-online':'is-offline'}/><div><small>MODEL CONNECTION</small><b>{status?.model||'Qwen vision model'}</b><span>{status?.configured?'Model installed · test generation below':'Connection needs checking'}</span></div></div><div className="copilot-hero-stat"><div><small>ROAD SEGMENTS</small><b>{roads.length}</b></div><div><small>SELECTED</small><b>{scopeMode==='selected'?selectedRoadIds.length:'All'}</b></div></div><div className="copilot-hero-note">A status check confirms the server and model are installed. Use “Test model” to confirm that it can generate a real answer.</div></div>
+    </section>
+    <section className="panel ai-question-panel">
+      <div className="panel-head"><div><div className="eyebrow">ASK THE LOCAL MODEL</div><h3>Ask RoadIntel AI</h3><p>Ask your own questions about the project, road data, algorithms or general road-safety topics. Project-specific answers use the current MongoDB records.</p></div><Bot size={20}/></div>
+      <textarea className="ai-question-input" value={question} onChange={e=>setQuestion(e.target.value)} rows={3} maxLength={4000} placeholder="For example: Which roads need inspection first, and why?" onKeyDown={e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();askRoadIntel();}}}/>
+      <div className="ai-question-actions"><span>Ctrl + Enter to send · Up to 4,000 characters</span><button className="btn primary" onClick={askRoadIntel} disabled={askBusy||!question.trim()}>{askBusy?'Thinking…':'Ask AI'} <Sparkles size={15}/></button></div>
+      {answer&&<div className="ai-question-answer"><div className="ai-answer-meta"><b>{answerModel==='Request error'?'Request failed':`Answer from ${answerModel}`}</b><button type="button" className="text-btn" onClick={()=>{navigator.clipboard?.writeText(answer).then(()=>onNotify('AI answer copied')).catch(()=>onNotify('Could not access clipboard',true));}}>Copy answer</button></div><ReportReader text={answer}/></div>}
     </section>
     <div className="copilot-workspace">
       <section className="panel copilot-builder ai-config-panel">
@@ -654,14 +675,14 @@ function SystemPage({graph,health,onNotify,refresh,user}) {
     <section className="panel"><div className="panel-head"><div><h3>Road network source</h3><p>Replace the small teaching graph with a larger OpenStreetMap driving network.</p></div><Badge tone={graph?.source==='OpenStreetMap'?'success':'warning'}>{graph?.source==='OpenStreetMap'?'OpenStreetMap':'Demo graph'}</Badge></div>
       <div className="source-row"><div className="source-logo">OSM</div><div><b>OpenStreetMap + OSMnx</b><p>OpenStreetMap roads are community-contributed mapping data. Import is optional and subject to Overpass availability and usage limits.</p><a href="https://github.com/gboeing/osmnx" target="_blank" rel="noreferrer">OSMnx GitHub <ArrowRight size={13}/></a></div><button className="btn primary" onClick={importOSM} disabled={busy}>{busy?'Importing…':'Import Karachi roads'} <CloudDownload size={15}/></button></div>
     </section>
-    <section className="panel"><div className="panel-head"><div><h3>Database and API</h3><p>Persistent storage is configured through DATABASE_URL.</p></div><Badge tone="success">{health?.database||'Unknown'}</Badge></div><div className="system-details four"><div><span>API version</span><b>{health?.version||'—'}</b></div><div><span>Database</span><b>{health?.database||'—'}</b></div><div><span>Graph source</span><b>{graph?.source||'—'}</b></div><div><span>API status</span><b>{health?.ok?'Healthy':'Unknown'}</b></div></div></section>
+    <section className="panel"><div className="panel-head"><div><h3>Database and API</h3><p>Application records are stored in MongoDB collections.</p></div><Badge tone="success">{health?.database||'Unknown'}</Badge></div><div className="system-details four"><div><span>API version</span><b>{health?.version||'—'}</b></div><div><span>Database</span><b>{health?.database||'—'}</b></div><div><span>Graph source</span><b>{graph?.source||'—'}</b></div><div><span>API status</span><b>{health?.ok?'Healthy':'Unknown'}</b></div></div></section>
     {user?.role==='super_admin'&&<section className="panel"><div className="panel-head"><div><h3>User access</h3><p>Administrative user records. Citizen information is not exposed here.</p></div>{user?.role==='super_admin'&&<button className="text-btn" onClick={loadAdminData}>Refresh users <RefreshCw size={14}/></button>}</div>
       <Table columns={[{key:'full_name',label:'User'},{key:'email',label:'Email'},{key:'role',label:'Role',render:r=><select value={r.role} disabled={r.id===user.id} onChange={e=>setRole(r,e.target.value)}>{['citizen','analyst','inspector','official'].map(role=><option key={role}>{role}</option>)}</select>},{key:'active',label:'Status',render:r=><Badge tone={r.active?'success':'danger'}>{r.active?'Active':'Disabled'}</Badge>},{key:'created_at',label:'Created',render:r=>date(r.created_at)},{key:'actions',label:'Actions',render:r=><div className="row-actions">{r.id!==user.id&&<button onClick={()=>toggleActive(r)}>{r.active?'Disable':'Activate'}</button>}</div>}]} rows={users}/>
     </section>}
     {user?.role==='super_admin'&&<section className="panel"><div className="panel-head"><div><h3>Administrative audit trail</h3><p>Recent sign-ins, reviews, repairs, sensor simulations, user changes and data imports.</p></div><Badge tone="info">Latest {logs.length}</Badge></div>
       <Table columns={[{key:'created_at',label:'Time',render:r=>date(r.created_at)},{key:'actor_email',label:'Actor'},{key:'action',label:'Action',render:r=><Badge tone="muted">{r.action}</Badge>},{key:'entity_type',label:'Record'},{key:'entity_id',label:'Record ID'},{key:'details',label:'Details',render:r=><span className="audit-details">{JSON.stringify(r.details||{})}</span>}]} rows={logs} emptyText="No administrative actions have been recorded yet."/>
     </section>}
-    <section className="panel"><h3>Operational safety notes</h3><div className="need-grid"><div><Shield size={16}/> Change the seeded demo administrator password before deployment.</div><div><Database size={16}/> Use managed PostgreSQL for shared cloud persistence.</div><div><Map size={16}/> Respect OSM attribution and tile usage rules.</div><div><Zap size={16}/> Colab is temporary compute, not production hosting.</div></div></section>
+    <section className="panel"><h3>Operational safety notes</h3><div className="need-grid"><div><Shield size={16}/> Change the seeded demo administrator password before deployment.</div><div><Database size={16}/> Use MongoDB Atlas or another managed MongoDB deployment for shared cloud persistence.</div><div><Map size={16}/> Respect OSM attribution and tile usage rules.</div><div><Zap size={16}/> Colab is temporary compute, not production hosting.</div></div></section>
   </div>;
 }
 

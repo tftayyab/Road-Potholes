@@ -305,3 +305,7 @@
 .report-job-progress{display:flex;align-items:center;gap:9px;margin-top:10px;padding:10px 12px;border:1px solid #b9d6ce;border-radius:10px;background:#eff8f5;color:#235b50;font-size:13px;line-height:1.45}
 .report-job-progress:before{content:"";width:8px;height:8px;flex:0 0 8px;border-radius:50%;background:#149777;box-shadow:0 0 0 4px #14977720;animation:reportPulse 1.4s ease-in-out infinite}
 @keyframes reportPulse{50%{opacity:.45;box-shadow:0 0 0 7px #14977710}}
+
+
+/* General-purpose, single-turn Ollama Q&A in the Copilot workspace. */
+.ai-question-panel{display:flex;flex-direction:column;gap:14px;margin-bottom:20px}.ai-question-input{width:100%;min-height:96px;resize:vertical;border:1px solid var(--line,#d9e2e7);border-radius:12px;background:var(--surface-soft,#f8fafb);color:inherit;padding:13px 14px;font:inherit;line-height:1.5;outline:none}.ai-question-input:focus{border-color:var(--accent,#168a78);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent,#168a78) 13%,transparent)}.ai-question-actions{display:flex;align-items:center;justify-content:space-between;gap:12px}.ai-question-actions>span{font-size:12px;color:var(--muted,#718096)}.ai-question-answer{border-top:1px solid var(--line,#d9e2e7);padding-top:14px}.ai-answer-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.ai-answer-meta>b{font-size:13px;color:var(--text,#20303b)}@media(max-width:640px){.ai-question-actions{align-items:stretch;flex-direction:column}.ai-question-actions .btn{width:100%}}

@@ -1,5 +1,5 @@
 # Paste this entire file into ONE Google Colab cell.
-# It clones your GitHub repository, asks for an optional online PostgreSQL URL,
+# It clones your GitHub repository, connects to MongoDB,
 # checks the runtime GPU, selects a vision-capable Ollama model, and launches API + UI.
 import os, re, sys, time, shutil, subprocess, secrets, getpass
 from pathlib import Path
@@ -11,16 +11,19 @@ except ImportError:
     import requests
 from IPython.display import display, HTML
 
-print("SMART ROAD INTELLIGENCE — GOOGLE COLAB LAUNCHER")
+print("ROAD INTELLIGENCE — MONGODB + OLLAMA GOOGLE COLAB LAUNCHER")
 repo_url = input("GitHub repository URL: ").strip()
 if not re.match(r"^https://github\.com/[^/]+/[^/]+(?:\.git)?/?$", repo_url):
     raise ValueError("Enter a GitHub repository URL such as https://github.com/username/SmartRoadIntelligence")
 branch = input("Branch name (press Enter for the repository default): ").strip()
 use_upstream_detector = input("Also install the pretrained RDD-YOLO road-damage model from GitHub? [Y/n]: ").strip().lower() not in ("n", "no")
 github_token = getpass.getpass("GitHub token (optional; only needed for a private repository): ").strip()
-db_url = getpass.getpass("Online PostgreSQL URL (press Enter for temporary SQLite): ").strip()
-if db_url and not (db_url.startswith("postgresql://") or db_url.startswith("postgres://") or db_url.startswith("postgresql+psycopg://") or db_url.startswith("sqlite:///")):
-    raise ValueError("Database URL must start with postgresql://, postgres://, postgresql+psycopg://, or sqlite:///")
+mongo_uri = getpass.getpass("MongoDB URI (MongoDB Atlas is recommended for Colab): ").strip()
+if not (mongo_uri.startswith("mongodb://") or mongo_uri.startswith("mongodb+srv://")):
+    raise ValueError("Enter a MongoDB URI beginning with mongodb:// or mongodb+srv://. A MongoDB server running only on your computer is not reachable from Colab.")
+mongo_database = input("MongoDB database name [smartroad_intelligence]: ").strip() or "smartroad_intelligence"
+if not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", mongo_database):
+    raise ValueError("Use a MongoDB database name with 1–63 letters, numbers, underscores or hyphens.")
 admin_password = getpass.getpass("Set a strong admin password for this Colab session (12+ characters): ").strip()
 if len(admin_password) < 12:
     raise ValueError("Use an admin password with at least 12 characters. It will not be printed.")
@@ -50,7 +53,7 @@ for log_name in ("backend_log", "frontend_log"):
 WORKDIR = Path("/content/SmartRoadIntelligence")
 DATA_DIR = Path("/content/sri-data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-# Reuse the checkout if the cell is rerun in the same live runtime; keep SQLite and OSM cache outside Git.
+# Reuse the checkout if the cell is rerun in the same live runtime; keep uploads and OSM cache outside Git.
 clone_env = os.environ.copy()
 clone_env["GIT_TERMINAL_PROMPT"] = "0"
 askpass_path = Path("/content/sri-git-askpass.sh")
@@ -333,14 +336,15 @@ try:
     if not model_ready:
         raise RuntimeError("No Qwen3.5 model could be pulled and tested. " + " | ".join(model_errors))
 
-    # Keep a smaller, vision-capable backup model installed. The app will use it only
-    # when the primary 9B model cannot complete a report or image review.
-    backup_model = "qwen3.5:4b" if vram_free_gb >= 6 else "qwen3.5:2b" if vram_free_gb >= 3 else "qwen3.5:0.8b"
-    if backup_model != model:
+    # Keep the next smaller vision-capable model installed, not a duplicate of the
+    # primary model selected after any download fallbacks.
+    backup_order = ["qwen3.5:4b", "qwen3.5:2b", "qwen3.5:0.8b"]
+    backup_model = backup_order[backup_order.index(model) + 1] if model in backup_order and backup_order.index(model) + 1 < len(backup_order) else (backup_order[0] if model not in backup_order else "")
+    if backup_model:
         current_tags = requests.get("http://127.0.0.1:11434/api/tags", timeout=10).json().get("models", [])
         current_names = [item.get("name", "") for item in current_tags]
         if backup_model not in current_names and backup_model + ":latest" not in current_names:
-            ollama_log(f"Installing backup Ollama model {backup_model} for report/image fallback...")
+            ollama_log(f"Installing smaller backup Ollama model {backup_model} for report/question/image fallback...")
             backup_pull = subprocess.run([ollama_executable, "pull", backup_model], text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=2400, check=False)
             backup_output = (backup_pull.stdout or "").strip()
@@ -350,6 +354,8 @@ try:
                 ollama_log(f"Backup model {backup_model} installed.")
             else:
                 ollama_log(f"Backup model {backup_model} could not be installed (exit {backup_pull.returncode}); primary model remains selected.")
+    else:
+        ollama_log("The smallest 0.8B model is selected; no smaller backup is available.")
 except Exception as exc:
     ollama_ready = False
     model = ""
@@ -388,10 +394,10 @@ print("Node.js:", subprocess.check_output(["node", "--version"], text=True).stri
 
 # Runtime environment (secrets are never printed).
 env = os.environ.copy()
-if db_url:
-    env["DATABASE_URL"] = db_url
-else:
-    env["DATABASE_URL"] = "sqlite:////content/sri-data/smartroad.db"
+env["MONGODB_URI"] = mongo_uri
+env["MONGODB_DATABASE"] = mongo_database
+env.pop("MONGO_URI", None)
+env.pop("DATABASE_URL", None)
 env["SMARTROAD_GRAPH_CACHE"] = str(DATA_DIR / "karachi_osm_network.json")
 env["UPLOAD_DIR"] = str(DATA_DIR / "uploads")
 env["JWT_SECRET"] = secrets.token_urlsafe(48)
@@ -414,6 +420,12 @@ env["CORS_ORIGINS"] = "*"
 env["PYTHONUNBUFFERED"] = "1"
 
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "backend/requirements.txt"], cwd=WORKDIR, check=True)
+# Verify MongoDB credentials/network access before starting FastAPI. The URI is never printed.
+from pymongo import MongoClient
+mongo_client_check = MongoClient(mongo_uri, serverSelectionTimeoutMS=15000, connectTimeoutMS=15000, tz_aware=True)
+mongo_client_check.admin.command("ping")
+print("MongoDB connection verified | database:", mongo_database)
+mongo_client_check.close()
 subprocess.run([sys.executable, "-m", "compileall", "-q", "backend/app", "backend/train_vibration_model.py"],
                cwd=WORKDIR, check=True)
 print("Backend Python files compiled successfully.")
@@ -468,7 +480,7 @@ if not api_ready:
 openapi_response = requests.get("http://127.0.0.1:8000/openapi.json", timeout=10)
 openapi_response.raise_for_status()
 openapi_paths = set(openapi_response.json().get("paths", {}))
-required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status", "/api/weather", "/api/infrastructure-layers", "/api/llm/status", "/api/llm/report", "/api/llm/area-report", "/api/llm/route-report", "/api/llm/test", "/api/llm/jobs/area-report", "/api/llm/jobs/route-report", "/api/llm/jobs/summary"}
+required_api_paths = {"/api/health", "/api/auth/login", "/api/map-data", "/api/sensors/classify-window", "/api/sensors/window-events", "/api/vision/status", "/api/weather", "/api/infrastructure-layers", "/api/llm/status", "/api/llm/report", "/api/llm/area-report", "/api/llm/route-report", "/api/llm/test", "/api/llm/ask", "/api/llm/jobs/area-report", "/api/llm/jobs/route-report", "/api/llm/jobs/summary"}
 missing_api_paths = required_api_paths - openapi_paths
 if missing_api_paths:
     raise RuntimeError("Backend is missing required endpoints: " + ", ".join(sorted(missing_api_paths)))
@@ -487,6 +499,7 @@ for evidence_path in ("/demo-evidence/pothole-01.svg", "/api/demo-evidence/potho
         raise RuntimeError(f"Demo evidence path did not return SVG content: {evidence_path}")
 print("Synthetic demo evidence checks passed (both URL forms).")
 ollama_backend_verified = False
+ollama_question_verified = False
 ollama_backend_model = ""
 try:
     llm_check = requests.get("http://127.0.0.1:8000/api/llm/status", timeout=5).json()
@@ -509,9 +522,21 @@ try:
             ollama_backend_model = test_json.get("model", "unknown")
             print("Ollama model used by the application:", ollama_backend_model,
                   "| fallback:", bool(test_json.get("used_fallback")))
+            # Exercise the actual free-form Q&A path with the seeded MongoDB context.
+            ask_check = requests.post("http://127.0.0.1:8000/api/llm/ask",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"question": "In one short sentence, what kinds of records does this Smart Road Intelligence project store?"},
+                timeout=360)
+            ask_check.raise_for_status()
+            ask_json = ask_check.json()
+            ask_answer = str(ask_json.get("answer") or "").strip()
+            if not ask_answer:
+                raise RuntimeError("The app's free-form /api/llm/ask endpoint returned an empty answer")
+            ollama_question_verified = True
+            print("Free-form AI question test passed:", ask_answer[:160])
         except Exception as ai_exc:
-            print("WARNING: Backend-to-Ollama generation test failed:", ai_exc)
-            print("Check /content/sri-backend.log and /content/ollama-server.log")
+            print("WARNING: Backend-to-Ollama test failed:", ai_exc)
+            print("Check /content/sri-backend.log, /content/ollama-server.log and /content/ollama-install.log")
     else:
         print("Ollama diagnostic log: /content/ollama-install.log; server log: /content/ollama-server.log")
 except Exception as exc:
@@ -586,9 +611,10 @@ print("\nPROJECT STARTED")
 print("GPU:", gpu_info)
 print("Ollama model:", model or "not available")
 print("Backend-to-Ollama generation:", f"VERIFIED ({ollama_backend_model})" if ollama_backend_verified else "NOT VERIFIED — use AI Copilot > Test model and inspect the diagnostic logs")
+print("Free-form AI Q&A route:", "VERIFIED" if ollama_question_verified else "NOT VERIFIED — see the backend and Ollama logs")
 print("YOLO road-damage detector:", Path(env["YOLO_MODEL_PATH"]).name if env.get("YOLO_MODEL_PATH") else "not available")
 print("Ollama reports and image review:", (ollama_backend_model or model) if ollama_backend_verified else "not confirmed (dashboard remains available)")
-print("Database:", "online PostgreSQL configured" if db_url else "SQLite stored in /content/sri-data for this live runtime")
+print("Database: MongoDB | database:", mongo_database, "| seeded demo records are stored in MongoDB collections")
 print("Admin email: admin@smartroad.local")
 print("Admin password: the password you entered above (hidden)")
 print("Frontend:", ui_url)

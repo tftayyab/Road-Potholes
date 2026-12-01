@@ -2,9 +2,9 @@
 
 ## Run modes
 
-- **Local:** FastAPI on port 8000, Vite development server on port 5173, SQLite by default.
-- **Google Colab:** clone the user's GitHub repository, choose Ollama model using currently free NVIDIA VRAM, run FastAPI, build the production Vite assets, serve them on port 5173, and expose the UI/API with temporary Cloudflare Quick Tunnels.
-- **Docker Compose:** PostgreSQL/PostGIS, Ollama, FastAPI and Nginx frontend, with persistent volumes for database, model cache, imported road graph and citizen photos.
+- **Local:** FastAPI on port 8000, Vite development server on port 5173, MongoDB Community Server or MongoDB Atlas.
+- **Google Colab:** clone the user's GitHub repository, connect to the supplied MongoDB deployment, choose an Ollama model using currently free NVIDIA VRAM, run FastAPI, build the production Vite assets, serve them from the API process, and expose the UI/API with a temporary Cloudflare Quick Tunnel.
+- **Docker Compose:** MongoDB, Ollama, FastAPI and Nginx frontend, with persistent volumes for database, model cache, imported road graph and citizen photos.
 
 ## Roles
 
@@ -18,7 +18,11 @@ All public temporary tunnels are internet-accessible. Use only synthetic data in
 
 ## Persistence
 
-PostgreSQL stores application entities and an active OSM graph snapshot. SQLite persists only while the Colab VM remains alive. Colab upload files, downloaded Ollama models and the file-based OSM cache live on the temporary VM. The Docker configuration uses persistent Docker volumes. A durable private object storage service must be integrated before relying on photo persistence outside that deployment.
+MongoDB stores application entities and the active OSM graph snapshot in separate collections. The Colab MongoDB database remains available independently of the Colab VM, but uploaded citizen photos, downloaded Ollama models and the file-based OSM cache live on the temporary VM. The Docker configuration uses persistent Docker volumes. A durable private object-storage service must be integrated before relying on photo persistence outside that deployment.
+
+## AI request flow
+
+The AI Copilot offers both grounded executive-report jobs and a free-form question endpoint (`POST /api/llm/ask`). Free-form questions may cover the current MongoDB dataset or general technical topics. The backend uses Ollama's chat API first, then installed fallback models and the generate API if no final answer text is returned. Private model reasoning is never shown as the answer. The Colab launcher verifies generation through the same FastAPI helper used by the application.
 
 ## External dependency limits
 

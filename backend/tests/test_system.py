@@ -1084,3 +1084,53 @@ def test_overall_summary_job_is_pollable(monkeypatch):
             time.sleep(.05)
         assert final and final["status"] == "completed", final
         assert final["result"]["report"].startswith("# Overall test report")
+
+
+def test_ai_ask_endpoint_passes_the_users_question_to_ollama(monkeypatch):
+    import app.main as main_module
+    captured = {}
+    monkeypatch.setenv("OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3.5:4b")
+    def fake_chat(messages, **kwargs):
+        captured["messages"] = messages
+        return "qwen3.5:4b", "The lowest-scoring assessed roads should be inspected first."
+    monkeypatch.setattr(main_module, "_ollama_chat_text", fake_chat)
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json={"email":"admin@smartroad.local", "password":"RoadIntel@123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        response = client.post("/api/llm/ask", headers=headers,
+            json={"question":"Which roads should be inspected first?"})
+        assert response.status_code == 200, response.text
+        assert response.json()["answer"].startswith("The lowest-scoring")
+        assert "Which roads should be inspected first?" in captured["messages"][-1]["content"]
+
+
+def test_ollama_chat_uses_generate_endpoint_when_all_chat_candidates_return_empty(monkeypatch):
+    import app.main as main_module
+    monkeypatch.setenv("OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3.5:4b")
+    monkeypatch.setenv("OLLAMA_FALLBACK_MODELS", "qwen3.5:2b")
+    calls = []
+    class TagsResponse:
+        def raise_for_status(self): return None
+        def json(self): return {"models": [{"name":"qwen3.5:4b"}]}
+    class EmptyChatResponse:
+        def raise_for_status(self): return None
+        def json(self): return {"message": {"content":"", "thinking":"only internal reasoning"}}
+    class GenerateResponse:
+        def raise_for_status(self): return None
+        def json(self): return {"response":"Final answer from the generate endpoint."}
+    monkeypatch.setattr(main_module.requests, "get", lambda url, timeout=None: TagsResponse())
+    def fake_post(url, json=None, timeout=None):
+        calls.append((url, json))
+        return EmptyChatResponse() if url.endswith("/api/chat") else GenerateResponse()
+    monkeypatch.setattr(main_module.requests, "post", fake_post)
+    used_model, answer = main_module._ollama_chat_text(
+        [{"role":"user", "content":"Answer this question."}],
+        model="qwen3.5:4b", num_ctx=2048, num_predict=128, timeout=3,
+    )
+    assert used_model == "qwen3.5:4b"
+    assert answer == "Final answer from the generate endpoint."
+    assert [url.rsplit('/', 1)[-1] for url, _ in calls] == ["chat", "generate"]
+    assert all(payload["think"] is False for _, payload in calls)

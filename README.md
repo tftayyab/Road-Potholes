@@ -8,17 +8,18 @@ A free-first, extensible prototype for road-condition monitoring, motorcycle sur
 
 - **React + Vite dashboard:** responsive operations workspace plus a true edge-to-edge full-screen Leaflet map, explanatory map legend, clickable road / defect / utility details, independent road and defect filters, user-uploaded GeoJSON infrastructure layers, weather chip, road register, defect management, motorcycle fleet, citizen portal, repair history, Ignore System, survey coverage, maintenance outlook, analytics/CSV export, image lab, Ollama copilot and settings.
 - **FastAPI backend:** authentication, role checks, input validation, database persistence, REST API, telemetry ingestion, window-based vibration classification with stored GPS-linked event records, CSV reporting, private citizen-photo uploads, administrative audit trail, free Open-Meteo weather context, GeoJSON infrastructure-layer storage, local model integration and optional computer-vision inference.
-- **Database:** SQLite by default; PostgreSQL supported through `DATABASE_URL` (PostGIS-compatible PostgreSQL can be used if desired). Tables are created on startup. Imported OSM graph snapshots are also stored in the database, so a persistent PostgreSQL database can restore the network after a Colab runtime restart.
+- **Database:** MongoDB is the primary database. Roads, defects, users, sensor readings, reports, repairs, infrastructure layers, audit records and imported OSM graph snapshots are stored in separate MongoDB collections. The project uses the same MongoDB backend locally, in Docker and in Colab. A legacy SQLAlchemy/SQLite fallback remains only for backwards-compatible automated tests.
 - **Routing:** NetworkX graph algorithms, teaching expansion traces, multi-stop inspection planning and optional OpenStreetMap road graph import through OSMnx.
 - **Ollama:** grounded plain-English executive reports plus optional vision-language road-photo review. The Colab launcher has an official-install fallback, server health checks, model pull, and a real test prompt before declaring AI ready.
 - **Optional YOLO adapter:** accepts a compatible trained road-damage model. No model weights are bundled in this ZIP. The Colab launcher can optionally fetch a pretrained checkpoint from the external [RDD-YOLO GitHub project](https://github.com/ethical0101/RDD-YOLO), install its inference dependency, and configure the adapter. AI detections can be overlaid on the uploaded image and optionally saved as **Needs review** defect records when explicit GPS coordinates are supplied; they are never auto-verified.
 
 ## Quick start — Windows 10/11
 
-Requirements: Python 3.10+, Node.js 20+, Git. An NVIDIA GPU is optional.
+Requirements: Python 3.10+, Node.js 20+, Git and MongoDB Community Server (or a MongoDB Atlas connection string). An NVIDIA GPU is optional.
 
 1. Extract the ZIP and open a terminal in the project folder.
-2. Start the backend:
+2. Start MongoDB Community Server locally (default URI `mongodb://localhost:27017`) or set `MONGODB_URI` in `backend/.env` to your MongoDB Atlas connection string. The default database name is `smartroad_intelligence`.
+3. Start the backend:
 
 ```powershell
 cd backend
@@ -29,7 +30,7 @@ Copy-Item .env.example .env
 uvicorn app.main:app --reload --env-file .env --host 127.0.0.1 --port 8000
 ```
 
-3. Open a second terminal and start the frontend:
+4. Open a second terminal and start the frontend:
 
 ```powershell
 cd frontend
@@ -37,9 +38,9 @@ npm install
 npm run dev
 ```
 
-4. Open `http://localhost:5173`. API documentation is at `http://localhost:8000/docs`. The login form starts with a blank password field. Use the local demo password shown in the login card for a local run. In Google Colab, use the password entered in the launcher; it replaces the local default on each launch.
+5. Open `http://localhost:5173`. API documentation is at `http://localhost:8000/docs`. The login form starts with a blank password field. Use the local demo password shown in the login card for a local run. In Google Colab, use the password entered in the launcher; it replaces the local default on each launch.
 
-The backend runs with SQLite by default. `smartroad.db` is created in the `backend` folder when Uvicorn is started from that folder.
+The backend writes to MongoDB when `MONGODB_URI` is set. The startup seeder inserts the synthetic demo sample records into MongoDB collections and preserves existing field records.
 
 ### Demo login
 
@@ -50,9 +51,9 @@ Change the password before exposing the app to the internet. Set `JWT_SECRET` to
 
 ## Google Colab — one cell
 
-See [`README_COLAB.md`](README_COLAB.md) or copy all of [`colab_launcher.py`](colab_launcher.py) into one Google Colab cell. The cell asks for a public GitHub repository URL, an optional online PostgreSQL URL, and a strong admin password. It checks the current GPU and VRAM, chooses a Qwen3.5 vision-language model, then launches Ollama and FastAPI, builds the Vite production frontend, serves the static frontend, and creates temporary Cloudflare tunnels.
+See [`README_COLAB.md`](README_COLAB.md) or copy all of [`colab_launcher.py`](colab_launcher.py) into one Google Colab cell. The cell asks for a public GitHub repository URL, a MongoDB connection URI (MongoDB Atlas is recommended for Colab), a database name, and a strong admin password. It checks the current GPU and VRAM, chooses a Qwen3.5 vision-language model, then launches Ollama and FastAPI, builds the Vite production frontend, serves the static frontend, and creates temporary Cloudflare tunnels.
 
-Colab is temporary compute, not production hosting. If you use SQLite, data is lost when the runtime is deleted. Use a managed PostgreSQL URL for database persistence. Uploaded images and local model files are not automatically copied to the remote database.
+Colab is temporary compute, not production hosting. Use MongoDB Atlas or another reachable MongoDB server for persistent records; Colab cannot connect to MongoDB running only on your own computer. The database URI is never printed. Uploaded images and local model files are not automatically copied to the remote database.
 
 ## Optional data and AI integrations
 
@@ -84,7 +85,7 @@ OLLAMA_BASE_URL=http://127.0.0.1:11434
 OLLAMA_MODEL=qwen3.5:4b
 ```
 
-The AI copilot writes reports only from metrics supplied by the backend. The Image Lab can send a road photograph to the vision-capable Ollama model for a cautious descriptive review. This is not a calibrated road-damage detector and does not create bounding boxes.
+The AI Copilot can generate grounded area/route reports and answer free-form questions through its Ask RoadIntel AI panel. Project-specific answers are grounded in a compact snapshot of MongoDB records. The AI copilot reports are generated from metrics supplied by the backend. The Image Lab can send a road photograph to the vision-capable Ollama model for a cautious descriptive review. This is not a calibrated road-damage detector and does not create bounding boxes.
 
 ### 3. Vibration-window classifier
 
@@ -103,15 +104,18 @@ pip install -r requirements-vision.txt
 
 Place an authorised, compatible road-damage model at `models/road_damage.pt` or set `YOLO_MODEL_PATH` to its location. YOLO detections can optionally be saved to the review queue only when GPS coordinates are supplied; they remain unverified and do not change condition scores until staff review. A training script is included at `scripts/train_yolo.py`; see [`docs/AI_MODEL_SETUP.md`](docs/AI_MODEL_SETUP.md) for a dataset-YAML example and training command. The output must be validated on representative Karachi images before operational use. No trained `.pt` model or labelled Karachi dataset is bundled.
 
-### 4. Optional PostgreSQL
+### 5. MongoDB storage
 
-Set `DATABASE_URL` before launching the backend. Example:
+MongoDB is the application's database for local development, Docker and Colab. For a local run, install/start MongoDB Community Server and use:
 
 ```env
-DATABASE_URL=postgresql://user:password@host:5432/database?sslmode=require
+MONGODB_URI=mongodb://localhost:27017
+MONGODB_DATABASE=smartroad_intelligence
 ```
 
-The backend normalizes PostgreSQL URLs to the Psycopg 3 SQLAlchemy driver. Keep connection strings private. Schema creation is automatic for a clean database; use managed backups and a migration tool before a production deployment.
+For Colab or another remote runtime, use a reachable MongoDB Atlas URI (`mongodb+srv://...`) and configure the Atlas network access list to allow the runtime to connect. The app creates its collections and indexes at startup and seeds the labelled demonstration records without overwriting existing field records. Keep connection strings private and configure managed backups before production use.
+
+The SQLAlchemy/SQLite compatibility path remains only for the automated test suite; normal project deployments should set `MONGODB_URI` and use MongoDB.
 
 ## Five university concepts — code locations
 
@@ -234,7 +238,7 @@ Sample GeoJSON utility layers are included in `examples/utility-layers/`. They a
 
 The Citizen Reporting Portal includes a map picker inside the photo-evidence section. A reporter can click or tap the map to set the precise report/photo coordinates; those latitude and longitude values are submitted with the photo URL and report record. Coordinates can still be edited manually. Citizen submissions remain unverified until an authorised reviewer checks them.
 
-The AI Copilot uses a shared Ollama chat helper for city-wide, selected-area, route and image review requests. The helper disables Qwen thinking using the top-level `think: false` request field, rejects reasoning-only/empty final answers, and can retry with an installed smaller Qwen model. The Copilot's **Test model** button and the Colab launcher's backend-to-Ollama test perform actual generation, not just a model-tag lookup. See [Ollama troubleshooting](docs/OLLAMA_TROUBLESHOOTING.md).
+The AI Copilot uses a shared Ollama chat helper for city-wide, selected-area, route, free-form question-and-answer and image-review requests. The helper disables Qwen thinking using the top-level `think: false` request field, rejects reasoning-only/empty final answers, can retry with an installed smaller Qwen model, and falls back to Ollama’s `/api/generate` endpoint if `/api/chat` returns no final `message.content`. The Copilot's **Test model** button and the Colab launcher's backend-to-Ollama test perform actual generation, not just a model-tag lookup. See [Ollama troubleshooting](docs/OLLAMA_TROUBLESHOOTING.md).
 
 
 ## Long-running AI reports and demo evidence URLs
