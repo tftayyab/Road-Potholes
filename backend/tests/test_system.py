@@ -1134,3 +1134,121 @@ def test_ollama_chat_uses_generate_endpoint_when_all_chat_candidates_return_empt
     assert answer == "Final answer from the generate endpoint."
     assert [url.rsplit('/', 1)[-1] for url, _ in calls] == ["chat", "generate"]
     assert all(payload["think"] is False for _, payload in calls)
+
+
+def test_report_prompt_compaction_removes_duplicate_weather_and_keeps_all_road_rows():
+    import app.main as main_module
+    facts = {
+        "report_scope": {"selected_road_ids": [f"road-{i}" for i in range(1000)],
+                         "selected_road_names": [f"Road {i}" for i in range(1000)]},
+        "road_network": {
+            "segment_count": 3,
+            "road_names": ["Road A", "Road B", "Road C"],
+            "condition_band_counts": {"Good": 1, "Poor": 2},
+            "segments": [
+                {"name": "Road A", "score": 90, "status": "Good", "observations": 4, "source": "survey"},
+                {"name": "Road B", "score": 35, "status": "Poor", "observations": 3, "source": "survey"},
+                {"name": "Road C", "score": 20, "status": "Critical", "observations": 2, "source": "survey"},
+            ],
+        },
+        "weather_context": {
+            "history": {"monthly_summary": [{"month": "January", "rain": 2}]},
+            "last_365_days": {"monthly_summary": [{"month": "January", "rain": 2}]},
+            "forecast": {"time": ["2026-12-01"]},
+            "next_7_days": {"daily": {"time": ["2026-12-01"]}},
+        },
+    }
+    compact = main_module._compact_report_facts_for_model(facts)
+    assert len(compact["road_network"]["segments"]) == 3
+    assert "road_names" not in compact["road_network"]
+    assert "last_365_days" not in compact["weather_context"]
+    assert "next_7_days" not in compact["weather_context"]
+    assert "selected_road_ids" not in compact["report_scope"]
+    assert compact["report_scope"]["selected_road_count"] == 1000
+    assert len(compact["report_scope"]["selected_road_name_sample"]) == 12
+    # Prompt-only compaction must not mutate the complete record returned to the UI.
+    assert len(facts["road_network"]["segments"]) == 3
+    assert "last_365_days" in facts["weather_context"]
+
+
+def test_large_report_requests_more_context_without_truncating_returned_facts(monkeypatch):
+    import app.main as main_module
+    monkeypatch.setenv("OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "4096")
+    monkeypatch.setenv("OLLAMA_MAX_CONTEXT", "16384")
+    captured = {}
+    monkeypatch.setattr(main_module, "ollama_is_enabled", lambda: True)
+    def fake_chat(messages, **kwargs):
+        captured["messages"] = messages
+        captured["kwargs"] = kwargs
+        return "test-model", "# Complete report\n\nAll road groups analysed."
+    monkeypatch.setattr(main_module, "_ollama_chat_text", fake_chat)
+    facts = {
+        "road_network": {
+            "segment_count": 140,
+            "condition_band_counts": {"Good": 40, "Fair": 35, "Poor": 40, "Critical": 25},
+            "segments": [
+                {"name": f"Road segment {i:03d}", "score": i % 100, "status": "Good", "observations": 3,
+                 "confidence_percent": 85, "simulated": False, "source": "field survey"}
+                for i in range(140)
+            ],
+        },
+        "weather_context": {
+            "history": {"monthly_summary": [{"month": f"Month {i}", "rain_mm": i} for i in range(12)]},
+            "last_365_days": {"duplicated": "large archive alias"},
+            "forecast": {"time": [f"Day {i}" for i in range(7)]},
+            "next_7_days": {"duplicated": "large forecast alias"},
+        },
+    }
+    result = main_module._local_report_from_facts(facts, "All roads report")
+    assert result["available"] is True
+    assert result["facts_used"] is facts
+    assert len(result["facts_used"]["road_network"]["segments"]) == 140
+    assert captured["kwargs"]["num_ctx"] > 4096
+    prompt_facts = captured["messages"][-1]["content"]
+    assert "duplicated" not in prompt_facts
+
+
+def test_area_facts_only_report_includes_the_complete_selected_road_register():
+    from app.main import build_facts_only_report
+    facts = {
+        "report_title": "All selected roads",
+        "report_scope": {"scope": "entire available network", "road_condition_filter": "All",
+                        "defect_type_filter": "All", "defect_review_filter": "All"},
+        "records_window_days": 365,
+        "road_network": {
+            "segment_count": 2, "total_mapped_length_km": 4.5,
+            "assessed_segments": 2, "segments_without_sufficient_evidence": 0,
+            "average_condition_score_assessed_roads_only": 62.5,
+            "average_confidence_percent_assessed": 81,
+            "condition_band_counts": {"Good": 1, "Poor": 1},
+            "segments": [
+                {"name": "Road Alpha", "score": 85, "status": "Good", "observations": 4,
+                 "confidence_percent": 90, "source": "field survey", "simulated": False},
+                {"name": "Road Beta", "score": 40, "status": "Poor", "observations": 3,
+                 "confidence_percent": 72, "source": "demo", "simulated": True},
+            ],
+        },
+        "defects": {"count_in_selected_area_and_period": 1, "by_type": {"Pothole": 1},
+                    "by_review_status": {"Needs review": 1}, "synthetic_count": 0,
+                    "photo_evidence_count": 1, "examples": []},
+        "citizen_reports": {"count": 2, "by_status": {"Submitted": 2}, "synthetic_count": 0,
+                            "with_photo": 1, "examples": []},
+        "field_inspection": {"sensor_observations": 5, "simulated_observations": 0,
+                             "average_speed_kmh": 24, "vibration_window_events": 1,
+                             "vibration_class_counts": {"rough": 1}},
+        "repairs": {"count": 1, "simulated_count": 0, "total_recorded_cost_pkr": 2500,
+                    "examples": []},
+        "infrastructure_layers": [],
+        "weather_context": {"source": "Open-Meteo", "history": {"start_date": "2025-12-01",
+                           "end_date": "2026-12-01", "monthly_summary": []},
+                            "forecast_summary": {"days": 7}},
+    }
+    report = build_facts_only_report(facts, "Ollama context overflow")
+    assert "Road Alpha" in report
+    assert "Road Beta" in report
+    assert "85/100" in report
+    assert "synthetic/demo" in report
+    assert "Pothole" in report
+    assert "2,500" in report
+    assert "Ollama context overflow" in report

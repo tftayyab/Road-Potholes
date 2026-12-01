@@ -102,7 +102,7 @@ class InspectionPlanIn(BaseModel):
     priority: dict[str, float] = Field(default_factory=dict)
 
 class AreaReportIn(BaseModel):
-    road_ids: list[str] = Field(default_factory=list, max_length=100)
+    road_ids: list[str] = Field(default_factory=list, max_length=1000)
     defect_type: str = Field(default="All", max_length=80)
     road_status: str = Field(default="All", max_length=40)
     review_status: str = Field(default="All", max_length=60)
@@ -1254,7 +1254,13 @@ def _ollama_chat_text(messages: list[dict], *, model: str | None = None, images:
     chat_failures = {}
     for index, candidate in enumerate(candidates):
         # Small fallback models use less context to reduce Colab GPU-memory pressure.
-        context = max(2048, min(int(num_ctx), 8192 if index == 0 else 4096))
+        try:
+            configured_max_context = int(os.getenv("OLLAMA_MAX_CONTEXT", "16384"))
+        except (TypeError, ValueError):
+            configured_max_context = 16384
+        configured_max_context = max(2048, min(configured_max_context, 32768))
+        model_context_limit = configured_max_context if index == 0 else min(configured_max_context, 12288)
+        context = max(2048, min(int(num_ctx), model_context_limit))
         prediction = max(128, min(int(num_predict), 1800 if index == 0 else 1200))
         options = {"num_ctx": context, "num_predict": prediction,
                    "temperature": 0.2, "top_p": 0.85}
@@ -1410,8 +1416,138 @@ def llm_ask(payload: AskAIIn, db: Session = Depends(get_db),
         raise HTTPException(503, f"Ollama could not generate an answer for this question. {detail}") from exc
 
 
+def build_area_facts_only_report(facts: dict, reason: str = "") -> str:
+    """Complete deterministic area/route report when Ollama cannot handle the prompt."""
+    scope = facts.get("report_scope", {}) or {}
+    network = facts.get("road_network", {}) or {}
+    defects = facts.get("defects", {}) or {}
+    citizens = facts.get("citizen_reports", {}) or {}
+    field = facts.get("field_inspection", {}) or {}
+    repairs = facts.get("repairs", {}) or {}
+    weather = facts.get("weather_context", {}) or {}
+    history = weather.get("history", {}) or {}
+    forecast = weather.get("forecast_summary", {}) or {}
+    current = weather.get("current", {}) or {}
+    roads = network.get("segments", []) or []
+    def value(item, suffix=""):
+        return "Not available" if item is None else f"{item}{suffix}"
+
+    lines = [
+        "SMART ROAD INTELLIGENCE — AREA FACTS REPORT",
+        f"Report: {facts.get('report_title', 'Road condition and risk report')}.",
+        f"Scope: {scope.get('scope', 'Selected road network')}; {network.get('segment_count', len(roads))} road segment(s); "
+        f"{facts.get('records_window_days', 'Not specified')} day incident window.",
+        f"Road condition filter: {scope.get('road_condition_filter', 'All')}; defect category: "
+        f"{scope.get('defect_type_filter', 'All')}; review status: {scope.get('defect_review_filter', 'All')}.",
+        ("Selected inspection route: " + " → ".join(scope.get("route_junctions", [])) + ". "
+         + f"Algorithm: {scope.get('algorithm', 'Not recorded')}; distance: {value(scope.get('total_distance_km'), ' km')}; "
+         + f"maintenance-cost proxy: {value(scope.get('total_maintenance_cost_proxy'), ' units')}.")
+        if scope.get("route_junctions") else f"Area label: {scope.get('area_label', 'Not specified')}.",
+        f"Generated: {datetime.now(timezone.utc).isoformat()}.",
+        "",
+        "1. EXECUTIVE OVERVIEW",
+        f"The selected network contains {network.get('segment_count', len(roads))} road segment(s) spanning "
+        f"{value(network.get('total_mapped_length_km'), ' km')}. "
+        f"{network.get('assessed_segments', 0)} segments have sufficient survey evidence; "
+        f"{network.get('segments_without_sufficient_evidence', 0)} do not.",
+        f"Average condition score for assessed roads only: {value(network.get('average_condition_score_assessed_roads_only'), '/100')}. "
+        f"Average confidence on assessed roads: {value(network.get('average_confidence_percent_assessed'), '%')}.",
+        "Condition bands: " + ", ".join(f"{key}: {count}" for key, count in (network.get("condition_band_counts") or {}).items()) + ".",
+        "",
+        "2. ROAD SEGMENT REGISTER",
+    ]
+    if roads:
+        for road in roads:
+            lines.append(
+                f"- {road.get('name', 'Unnamed road')}: {road.get('status', 'Unclassified')}; "
+                f"score {value(road.get('score'), '/100')}; {road.get('observations', 0)} observation(s); "
+                f"confidence {value(road.get('confidence_percent'), '%')}; "
+                f"source {road.get('source', 'Not recorded')}; "
+                f"{'synthetic/demo' if road.get('simulated') else 'recorded/non-demo'} record."
+            )
+    else:
+        lines.append("No road segment details are available in this report scope.")
+
+    lines += [
+        "",
+        "3. DEFECTS AND CITIZEN REPORTS",
+        f"Defects in the selected area and period: {defects.get('count_in_selected_area_and_period', 0)}; "
+        f"synthetic records: {defects.get('synthetic_count', 0)}; photo evidence: {defects.get('photo_evidence_count', 0)}.",
+        "Defect types: " + json.dumps(defects.get("by_type", {}), ensure_ascii=False) + ".",
+        "Defect review statuses: " + json.dumps(defects.get("by_review_status", {}), ensure_ascii=False) + ".",
+        f"Citizen reports: {citizens.get('count', 0)}; synthetic reports: {citizens.get('synthetic_count', 0)}; "
+        f"with photo: {citizens.get('with_photo', 0)}.",
+        "Citizen report statuses: " + json.dumps(citizens.get("by_status", {}), ensure_ascii=False) + ".",
+    ]
+    if defects.get("examples"):
+        lines.append("Selected defect examples (not the complete incident register):")
+        lines.extend(
+            f"- {item.get('type', 'Defect')}, severity {item.get('severity_1_to_5', '—')}/5, "
+            f"{item.get('status', 'Unreviewed')}, confidence {item.get('confidence_percent', '—')}%, "
+            f"road {item.get('road_id', 'not linked')}, {'synthetic' if item.get('simulated') else 'recorded'}."
+            for item in defects["examples"]
+        )
+    if citizens.get("examples"):
+        lines.append("Selected citizen submissions (not the complete submission register):")
+        lines.extend(
+            f"- {item.get('type', 'Issue')}: {item.get('status', 'Unknown status')}; "
+            f"{'synthetic' if item.get('simulated') else 'resident-submitted'} record."
+            for item in citizens["examples"]
+        )
+
+    lines += [
+        "",
+        "4. FIELD INSPECTION AND VIBRATION",
+        f"Sensor observations: {field.get('sensor_observations', 0)}; simulated observations: {field.get('simulated_observations', 0)}; "
+        f"average recorded speed: {value(field.get('average_speed_kmh'), ' km/h')}.",
+        f"Vibration-window events: {field.get('vibration_window_events', 0)}. "
+        "Vibration classifications: " + json.dumps(field.get("vibration_class_counts", {}), ensure_ascii=False) + ".",
+        "",
+        "5. REPAIRS AND MAINTENANCE",
+        f"Repair records: {repairs.get('count', 0)}; simulated repair records: {repairs.get('simulated_count', 0)}; "
+        f"recorded cost, including demo records: PKR {float(repairs.get('total_recorded_cost_pkr') or 0):,.0f}.",
+        "",
+        "6. WEATHER CONTEXT",
+        f"Source: {weather.get('source', 'Not available')}. Current temperature: {value(current.get('temperature_2m'), ' °C')}; "
+        f"humidity: {value(current.get('relative_humidity_2m'), '%')}; wind: {value(current.get('wind_speed_10m'), ' km/h')}.",
+        f"Historical period: {history.get('start_date', '—')} to {history.get('end_date', '—')}; "
+        f"average temperature: {value(history.get('average_temperature_c'), ' °C')}; "
+        f"total rainfall: {value(history.get('total_precipitation_mm'), ' mm')}; "
+        f"rainy days: {value(history.get('days_with_rain'))}.",
+        "Monthly pattern: " + ("; ".join(
+            f"{item.get('month')}: {value(item.get('average_temperature_c'), ' °C')} average temperature, "
+            f"{value(item.get('total_precipitation_mm'), ' mm')} rainfall"
+            for item in history.get("monthly_summary", [])
+        ) or "Not available in the current records."),
+        f"7-day forecast summary: average temperature {value(forecast.get('average_temperature_c'), ' °C')}; "
+        f"total rainfall {value(forecast.get('total_precipitation_mm'), ' mm')}; rainy days {value(forecast.get('days_with_rain'))}.",
+        "Weather history is gridded reanalysis and is not a street-level station measurement.",
+        "",
+        "7. INFRASTRUCTURE LAYERS",
+    ]
+    layers = facts.get("infrastructure_layers", []) or []
+    if layers:
+        lines.extend(f"- {item.get('name')} ({item.get('category')}): {item.get('feature_count', 0)} feature(s); source {item.get('source', 'Not recorded')}." for item in layers)
+    else:
+        lines.append("No infrastructure overlays are currently included in this report.")
+
+    lines += [
+        "",
+        "8. DATA QUALITY AND LIMITATIONS",
+        "This deterministic report uses the full set of selected road records and the aggregate counts supplied by the database. "
+        "Incident, citizen, sensor and repair examples are supporting samples; their totals and breakdowns cover the selected area and date window.",
+        "A citizen submission or AI suggestion is not a confirmed defect until field verified. Synthetic/demo records are not verified municipal survey data.",
+        "Nearby rainfall or utility infrastructure does not prove the cause of road damage. Condition scores and deterioration trends are limited by the available observations.",
+    ]
+    if reason:
+        lines.append(f"AI generation note: {reason}")
+    return "\n".join(lines)
+
+
 def build_facts_only_report(facts: dict, reason: str = "") -> str:
     """Readable, deterministic report used only when Ollama cannot generate one."""
+    if "road_network" in facts:
+        return build_area_facts_only_report(facts, reason)
     scope = facts.get("report_scope", {})
     dashboard = facts.get("overall_dashboard", {})
     roads = facts.get("road_condition", {})
@@ -1587,7 +1723,7 @@ def llm_report(db: Session = Depends(get_db), user: User = Depends(current_user)
 
 
 def _report_weather_brief(latitude: float, longitude: float):
-    """Fetch a year of daily archive data and compress it into readable seasonal facts."""
+    """Fetch annual weather context once and avoid duplicating the same arrays in the prompt."""
     try:
         raw = fetch_weather_context(latitude, longitude, 365)
         history = raw.get("history", {})
@@ -1604,20 +1740,82 @@ def _report_weather_brief(latitude: float, longitude: float):
             "source": raw.get("source"), "attribution": raw.get("attribution"),
             "coordinates": {"latitude": latitude, "longitude": longitude},
             "current": raw.get("current"), "history": history_brief,
-            "last_365_days": history_brief,
             "forecast_summary": raw.get("forecast_summary"),
             "forecast": raw.get("forecast", {}),
-            "next_7_days": {"forecast_summary": raw.get("forecast_summary"),
-                "daily": raw.get("forecast", {})},
             "method_note": "Historical weather is gridded reanalysis and may differ from street-level measurements."}
     except Exception as exc:
         return {"source": "Open-Meteo", "available": False,
                 "error": str(exc), "method_note": "Weather could not be retrieved for this report."}
 
 
+def _compact_report_facts_for_model(facts: dict, *, include_record_details: bool = True) -> dict:
+    """Build a prompt-only view; the full, unmodified facts remain available to the user."""
+    compact = json.loads(json.dumps(facts, ensure_ascii=False, default=str))
+    weather = compact.get("weather_context")
+    if isinstance(weather, dict):
+        # Older payloads can contain aliases that repeat identical annual and weekly arrays.
+        weather.pop("last_365_days", None)
+        weather.pop("next_7_days", None)
+
+    scope = compact.get("report_scope")
+    if isinstance(scope, dict):
+        selected_ids = scope.pop("selected_road_ids", []) or []
+        selected_names = scope.pop("selected_road_names", []) or []
+        if selected_ids:
+            scope["selected_road_count"] = len(selected_ids)
+        if selected_names:
+            scope["selected_road_name_count"] = len(selected_names)
+            scope["selected_road_name_sample"] = selected_names[:12]
+
+    road_network = compact.get("road_network")
+    if isinstance(road_network, dict):
+        # The same names are already present in the segment rows and report scope.
+        road_network.pop("road_names", None)
+        segments = road_network.get("segments") or []
+        if include_record_details:
+            road_network["segments"] = [{key: item.get(key) for key in (
+                "name", "score", "status", "observations", "confidence_percent", "simulated", "source"
+            ) if key in item} for item in segments if isinstance(item, dict)]
+        else:
+            # All aggregate counts still represent every selected road; this compact
+            # sample helps the model identify the strongest and weakest examples.
+            valid = [item for item in segments if isinstance(item, dict)]
+            scored = [item for item in valid if item.get("score") is not None]
+            scored.sort(key=lambda item: float(item.get("score", 101)))
+            lowest = scored[:12]
+            sample = lowest + [item for item in scored[-5:] if item not in lowest]
+            road_network["segments"] = [{key: item.get(key) for key in (
+                "name", "score", "status", "observations", "confidence_percent", "simulated"
+            ) if key in item} for item in sample]
+            road_network["detail_note"] = (
+                "Aggregate counts and averages cover every selected road segment; "
+                "the displayed road rows are a compact sample for prioritisation."
+            )
+
+    # Detailed examples support the totals; they must not crowd the actual summary.
+    for parent, key, limit in (
+        ("defects", "examples", 12), ("citizen_reports", "examples", 10),
+        ("field_inspection", "events", 12), ("repairs", "examples", 10),
+    ):
+        section = compact.get(parent)
+        if isinstance(section, dict) and isinstance(section.get(key), list):
+            section[key] = [
+                {field: (str(value)[:120] if field == "description" else value)
+                 for field, value in item.items()
+                 if field != "description" or include_record_details}
+                for item in section[key][:limit] if isinstance(item, dict)
+            ]
+    return compact
+
+
+def _estimate_prompt_tokens(messages: list[dict]) -> int:
+    """Conservative prompt-size estimate for mixed prose and JSON data."""
+    prompt_chars = sum(len(str(message.get("content") or "")) for message in messages)
+    return max(1, math.ceil(prompt_chars / 3.2))
+
+
 def _local_report_from_facts(facts: dict, title: str, extra_instructions: str = ""):
-    """Use Ollama when configured; otherwise return an honest facts-only report."""
-    base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    """Use Ollama with context-aware data compaction; always retain full source facts."""
     model = os.getenv("OLLAMA_MODEL") or "qwen3.5:4b"
     if not ollama_is_enabled():
         reason = "Ollama is disabled or did not pass the launcher health check."
@@ -1636,16 +1834,43 @@ def _local_report_from_facts(facts: dict, title: str, extra_instructions: str = 
             "Do not invent missing measurements, averages, budgets, dates or causal explanations. Say 'Not available in the current records' "
             "when a value is missing. End with a Data quality and limitations section. " + extra_instructions
         )
-        # Keep the prompt compact and the context bounded for common Colab GPUs.
-        facts_json = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Write the report titled: {title}. Use only the following project facts:\n" + facts_json}
-        ]
+        try:
+            configured_context = max(2048, int(os.getenv("OLLAMA_NUM_CTX", "8192")))
+        except (TypeError, ValueError):
+            configured_context = 8192
+        try:
+            maximum_context = max(4096, min(int(os.getenv("OLLAMA_MAX_CONTEXT", "16384")), 32768))
+        except (TypeError, ValueError):
+            maximum_context = 16384
+        output_tokens = 1800
+
+        def make_messages(prompt_facts: dict):
+            facts_json = json.dumps(prompt_facts, ensure_ascii=False, separators=(",", ":"))
+            return [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Write the report titled: {title}. Use only the following project facts:\n" + facts_json}
+            ]
+
+        prompt_facts = _compact_report_facts_for_model(facts, include_record_details=True)
+        messages = make_messages(prompt_facts)
+        estimated_context = _estimate_prompt_tokens(messages) + output_tokens + 512
+        if estimated_context > maximum_context:
+            # Strip descriptive example rows and use a compact road sample. The
+            # full, unmodified facts remain attached to the returned report.
+            prompt_facts = _compact_report_facts_for_model(facts, include_record_details=False)
+            messages = make_messages(prompt_facts)
+            estimated_context = _estimate_prompt_tokens(messages) + output_tokens + 512
+        if estimated_context > maximum_context:
+            raise RuntimeError(
+                f"The full report is too large for the configured Ollama context "
+                f"({estimated_context:,} estimated tokens; maximum {maximum_context:,}). "
+                "Increase OLLAMA_MAX_CONTEXT or select a smaller road area."
+            )
+
+        request_context = min(maximum_context, max(configured_context, estimated_context))
         used_model, report_text = _ollama_chat_text(
-            messages, model=model,
-            num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "8192")),
-            num_predict=2400, timeout=420, allow_fallback=True)
+            messages, model=model, num_ctx=request_context,
+            num_predict=output_tokens, timeout=600, allow_fallback=True)
         return {"available": True, "report_mode": "Ollama AI report", "model": used_model,
                 "report": report_text, "facts_used": facts}
     except Exception as exc:
@@ -1710,7 +1935,7 @@ def _build_area_facts(db: Session, selected_roads: list[RoadSegment], title: str
     return {
         "report_title": title, "report_scope": report_scope or {},
         "records_window_days": days,
-        "road_network": {"segment_count": len(selected_roads), "road_names": [r.name for r in selected_roads[:60]],
+        "road_network": {"segment_count": len(selected_roads), "road_names": [r.name for r in selected_roads],
             "total_mapped_length_km": round(sum(r.length_km for r in selected_roads),2),
             "condition_band_counts": band_counts,
             "average_condition_score_assessed_roads_only": round(sum(r.condition_score for r in assessed)/len(assessed),1) if assessed else None,
@@ -1719,7 +1944,7 @@ def _build_area_facts(db: Session, selected_roads: list[RoadSegment], title: str
             "segments": [{"name":r.name,"score":round(r.condition_score,1) if r.observation_count else None,
                 "status":r.status,"observations":r.observation_count,"confidence_percent":round(r.confidence*100),
                 "last_surveyed":dt_iso(r.last_surveyed),"monthly_trend_points":r.deterioration_per_month,
-                "simulated":r.simulated,"source":r.source} for r in selected_roads[:80]]},
+                "simulated":r.simulated,"source":r.source} for r in selected_roads]},
         "defects": {"count_in_selected_area_and_period":len(nearby_defects),"by_type":type_counts,
             "by_review_status":status_counts,"synthetic_count":sum(1 for d in nearby_defects if d.simulated),
             "photo_evidence_count":sum(1 for d in nearby_defects if d.image_url),

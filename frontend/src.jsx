@@ -518,13 +518,24 @@ function AICopilot({onNotify,roads=[],onRoadSelect}) {
   const [scopeMode,setScopeMode]=useState('all');
   const [selectedRoadIds,setSelectedRoadIds]=useState([]);
   const [roadSearch,setRoadSearch]=useState('');
+  const [roadDropdownOpen,setRoadDropdownOpen]=useState(false);
+  const roadDropdownRef=useRef(null);
   const [defectType,setDefectType]=useState('All');
   const [roadStatus,setRoadStatus]=useState('All');
   const [reviewStatus,setReviewStatus]=useState('All');
   const [areaLabel,setAreaLabel]=useState('');
   const [period,setPeriod]=useState('90');
   const [reportFacts,setReportFacts]=useState(null); const [reportProgress,setReportProgress]=useState('');
-  const roadMatches=roads.filter(r=>`${r.name} ${r.from_node} ${r.to_node}`.toLowerCase().includes(roadSearch.toLowerCase())).slice(0,50);
+  const matchingRoads=roads.filter(r=>`${r.name} ${r.from_node} ${r.to_node}`.toLowerCase().includes(roadSearch.trim().toLowerCase()));
+  const roadMatches=matchingRoads.slice(0,100);
+  useEffect(()=>{
+    if(!roadDropdownOpen)return;
+    const closeOnOutsideClick=e=>{if(!roadDropdownRef.current?.contains(e.target))setRoadDropdownOpen(false);};
+    const closeOnEscape=e=>{if(e.key==='Escape')setRoadDropdownOpen(false);};
+    document.addEventListener('mousedown',closeOnOutsideClick);
+    document.addEventListener('keydown',closeOnEscape);
+    return()=>{document.removeEventListener('mousedown',closeOnOutsideClick);document.removeEventListener('keydown',closeOnEscape);};
+  },[roadDropdownOpen]);
   async function refreshStatus(){
     setStatusBusy(true);
     try{setStatus(await api('/llm/status'));}
@@ -539,6 +550,7 @@ function AICopilot({onNotify,roads=[],onRoadSelect}) {
     finally{setTestBusy(false);refreshStatus();}
   }
   function toggleRoad(id){setSelectedRoadIds(prev=>prev.includes(id)?prev.filter(x=>x!==id):[...prev,id]);}
+  function selectShownRoads(){setSelectedRoadIds(prev=>Array.from(new Set([...prev,...roadMatches.map(r=>r.id)])));}
   async function askRoadIntel(){
     const prompt=question.trim();
     if(!prompt){onNotify('Enter a question for RoadIntel AI.',true);return;}
@@ -565,7 +577,8 @@ function AICopilot({onNotify,roads=[],onRoadSelect}) {
   }
   const modelState=status?.configured?'Ollama ready':status?.available?'Model missing':'Ollama offline';
   const modelTone=status?.configured?'success':'warning';
-  const selectedNames=roads.filter(r=>selectedRoadIds.includes(r.id)).map(r=>r.name);
+  const selectedRoads=roads.filter(r=>selectedRoadIds.includes(r.id));
+  const selectedNames=selectedRoads.map(r=>r.name);
   return <div className="page-stack copilot-page">
     <section className="copilot-hero">
       <div className="copilot-hero-copy"><div className="copilot-kicker"><Sparkles size={14}/> ROAD INTELLIGENCE STUDIO <span>LOCAL AI</span></div><h1>Make road data<br/><em>make sense.</em></h1><p>Turn inspections, defects, repairs and weather records into a clear briefing for decisions. Select the area, check the evidence, then generate your report.</p><div className="copilot-promise"><span><Shield size={14}/> Private local model</span><span><Database size={14}/> Grounded in project records</span><span><FileText size={14}/> Plain-language reports</span></div></div>
@@ -580,8 +593,18 @@ function AICopilot({onNotify,roads=[],onRoadSelect}) {
     <div className="copilot-workspace">
       <section className="panel copilot-builder ai-config-panel">
         <div className="panel-head"><div><h3>Report scope and filters</h3><p>Choose the area and records to include.</p></div><SlidersHorizontal size={18}/></div>
-        <label>Area to analyse<select value={scopeMode} onChange={e=>setScopeMode(e.target.value)}><option value="all">Entire available road network</option><option value="selected">Only selected road segments</option></select></label><label>Area / locality / junction search<input value={areaLabel} onChange={e=>setAreaLabel(e.target.value)} placeholder="e.g. Gulshan / PECHS / Shahrah-e-Faisal" maxLength={160}/></label><p className="muted-small">This text matches road names and junction names. For an exact boundary, select the road segments below; this demo does not create administrative area polygons automatically.</p>
-        {scopeMode==='selected'&&<div className="area-road-select"><div className="area-road-search"><Search size={14}/><input value={roadSearch} onChange={e=>setRoadSearch(e.target.value)} placeholder="Search roads or junctions…"/></div><div className="area-road-actions"><span>{selectedRoadIds.length} selected</span><button className="text-btn" type="button" onClick={()=>setSelectedRoadIds(roadMatches.map(r=>r.id))}>Select shown</button><button className="text-btn" type="button" onClick={()=>setSelectedRoadIds([])}>Clear</button></div><div className="area-road-list">{roadMatches.map(road=><div className="area-road-row" key={road.id}><label className="area-road-checkbox"><input type="checkbox" checked={selectedRoadIds.includes(road.id)} onChange={()=>toggleRoad(road.id)}/><span><b>{road.name}</b><small>{road.status} • {road.length_km.toFixed(1)} km</small></span><strong>{road.condition_score==null?'—':Math.round(road.condition_score)}</strong></label><button type="button" className="text-btn" onClick={()=>onRoadSelect?.(road)}><MapPin size={13}/> Map</button></div>)}{!roadMatches.length&&<Empty title="No matching roads" text="Try a shorter name or junction ID."/>}</div>{selectedNames.length>0&&<div className="selected-road-chips">{selectedNames.slice(0,8).map(name=><Badge key={name} tone="info">{name}</Badge>)}{selectedNames.length>8&&<Badge>+{selectedNames.length-8} more</Badge>}</div>}</div>}
+        <label>Area to analyse<select value={scopeMode} onChange={e=>{setScopeMode(e.target.value);setRoadDropdownOpen(false);}}><option value="all">Entire available road network</option><option value="selected">Only selected road segments</option></select></label><label>Area / locality / junction search<input value={areaLabel} onChange={e=>setAreaLabel(e.target.value)} placeholder="e.g. Gulshan / PECHS / Shahrah-e-Faisal" maxLength={160}/></label><p className="muted-small">This text matches road names and junction names. For an exact boundary, select the road segments below; this demo does not create administrative area polygons automatically.</p>
+        {scopeMode==='selected'&&<div className="area-road-select" ref={roadDropdownRef}>
+          <button type="button" className={`area-road-trigger ${roadDropdownOpen?'open':''}`} onClick={()=>setRoadDropdownOpen(open=>!open)} aria-expanded={roadDropdownOpen} aria-haspopup="true">
+            <span className="area-road-trigger-copy"><b>{selectedRoadIds.length?`${selectedRoadIds.length} road${selectedRoadIds.length===1?'':'s'} selected`:'Choose road segments'}</b><small>{selectedRoadIds.length?'Open to add or remove roads':'Search and select one or more roads'}</small></span><ChevronDown size={17}/>
+          </button>
+          {roadDropdownOpen&&<div className="area-road-menu">
+            <div className="area-road-search"><Search size={15}/><input autoFocus value={roadSearch} onChange={e=>setRoadSearch(e.target.value)} placeholder="Search road name or junction…" aria-label="Search road segments"/></div>
+            <div className="area-road-actions"><span>{matchingRoads.length} match{matchingRoads.length===1?'':'es'} · {selectedRoadIds.length} selected</span><div><button className="text-btn" type="button" onClick={selectShownRoads}>Select shown</button><button className="text-btn" type="button" onClick={()=>setSelectedRoadIds([])}>Clear</button></div></div>
+            <div className="area-road-list" role="group" aria-label="Road segments">{roadMatches.map(road=><div className={`area-road-row ${selectedRoadIds.includes(road.id)?'selected':''}`} key={road.id}><label className="area-road-checkbox"><input type="checkbox" checked={selectedRoadIds.includes(road.id)} onChange={()=>toggleRoad(road.id)}/><span><b>{road.name}</b><small>{road.status} · {road.length_km.toFixed(1)} km · {road.from_node} → {road.to_node}</small></span><strong>{road.condition_score==null?'—':Math.round(road.condition_score)}</strong></label><button type="button" className="text-btn" title={`Show ${road.name} on map`} onClick={()=>{setRoadDropdownOpen(false);onRoadSelect?.(road);}}><MapPin size={13}/></button></div>)}{!roadMatches.length&&<Empty title="No matching roads" text="Try a shorter road name or junction ID."/>}{matchingRoads.length>roadMatches.length&&<p className="area-road-limit-note">Showing the first 100 matches. Search to narrow the list.</p>}</div>
+          </div>}
+          {selectedNames.length>0&&<div className="selected-road-chips">{selectedRoads.slice(0,3).map(road=><Badge key={road.id} tone="info">{road.name}</Badge>)}{selectedNames.length>3&&<Badge>+{selectedNames.length-3} more</Badge>}</div>}
+        </div>}
         <div className="form-grid report-filter-grid"><label>Road condition band<select value={roadStatus} onChange={e=>setRoadStatus(e.target.value)}>{['All','Good','Fair','Poor','Critical','Insufficient data'].map(v=><option key={v}>{v}</option>)}</select></label><label>Defect review status<select value={reviewStatus} onChange={e=>setReviewStatus(e.target.value)}>{['All','Needs review','Verified','Assigned for repair','Resolved','Rejected','Ignored by location rule','Submitted','Under review'].map(v=><option key={v}>{v}</option>)}</select></label><label>Defect category<select value={defectType} onChange={e=>setDefectType(e.target.value)}>{['All','Pothole','Longitudinal crack','Transverse crack','Alligator cracking','Rough surface','Raised manhole','Road settlement','Uneven road'].map(v=><option key={v}>{v}</option>)}</select></label><label>Incident record period<select value={period} onChange={e=>setPeriod(e.target.value)}><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="180">Last 180 days</option><option value="365">Last 365 days</option></select></label></div>
         <div className="model-status-card copilot-model-check"><div className={`status-dot ${status?.configured?'online':'offline'}`}/><div className="copilot-model-copy"><b>{status?.model||'qwen3.5:9b'}</b><span>{status?.configured?'Server reachable · model installed':(status?.message||'Ollama endpoint or model is unavailable')}</span></div><button className="btn soft copilot-test-button" onClick={testModel} disabled={testBusy||!status?.configured}>{testBusy?'Testing…':'Test model'} <Zap size={13}/></button><button className="icon-btn" onClick={refreshStatus} disabled={statusBusy} title="Refresh Ollama connection"><RefreshCw size={15} className={statusBusy?'spin':''}/></button></div>
         {modelTest&&<div className={`copilot-test-result ${modelTest.ok?'success':'failure'}`}><b>{modelTest.ok?'Live generation test passed':'Live generation test failed'}</b><span>{modelTest.message}</span>{modelTest.reply&&<code>{modelTest.reply}</code>}</div>}

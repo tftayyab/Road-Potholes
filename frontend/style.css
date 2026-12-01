@@ -309,3 +309,35 @@
 
 /* General-purpose, single-turn Ollama Q&A in the Copilot workspace. */
 .ai-question-panel{display:flex;flex-direction:column;gap:14px;margin-bottom:20px}.ai-question-input{width:100%;min-height:96px;resize:vertical;border:1px solid var(--line,#d9e2e7);border-radius:12px;background:var(--surface-soft,#f8fafb);color:inherit;padding:13px 14px;font:inherit;line-height:1.5;outline:none}.ai-question-input:focus{border-color:var(--accent,#168a78);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent,#168a78) 13%,transparent)}.ai-question-actions{display:flex;align-items:center;justify-content:space-between;gap:12px}.ai-question-actions>span{font-size:12px;color:var(--muted,#718096)}.ai-question-answer{border-top:1px solid var(--line,#d9e2e7);padding-top:14px}.ai-answer-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.ai-answer-meta>b{font-size:13px;color:var(--text,#20303b)}@media(max-width:640px){.ai-question-actions{align-items:stretch;flex-direction:column}.ai-question-actions .btn{width:100%}}
+
+/* Searchable road multi-select dropdown in the AI report builder. */
+.copilot-builder .area-road-select{position:relative;display:grid;gap:9px;background:transparent;border:0;padding:0;z-index:5}
+.area-road-trigger{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:58px;padding:11px 13px;border:1px solid #dce8e4;border-radius:11px;background:linear-gradient(180deg,#fff,#f8fbfa);color:#3c5661;text-align:left;transition:border-color .18s,box-shadow .18s,background .18s}
+.area-road-trigger:hover,.area-road-trigger.open{border-color:#83c7b4;box-shadow:0 0 0 3px #168f7610;background:#fff}
+.area-road-trigger>svg{flex:none;color:#168c77;transition:transform .18s}
+.area-road-trigger.open>svg{transform:rotate(180deg)}
+.area-road-trigger-copy{display:grid;gap:4px;min-width:0}
+.area-road-trigger-copy b{font-size:12px;color:#36515e}
+.area-road-trigger-copy small{font-size:10px;color:#82949a;font-weight:500}
+.area-road-menu{position:absolute;top:calc(100% + 7px);left:0;right:0;z-index:50;padding:10px;border:1px solid #dce9e5;border-radius:13px;background:#fff;box-shadow:0 18px 42px #183b3424;}
+.area-road-search{display:flex;align-items:center;gap:8px;padding:0 10px;border:1px solid #e3ece8;border-radius:9px;background:#f8fbfa;color:#78918a}
+.area-road-search:focus-within{border-color:#83c7b4;box-shadow:0 0 0 3px #168f7610;background:#fff}
+.area-road-search input{width:100%;min-width:0;border:0!important;outline:0!important;background:transparent!important;box-shadow:none!important;padding:10px 0!important;min-height:38px!important;font-size:11px!important}
+.area-road-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 2px;color:#82949a;font-size:10px}
+.area-road-actions>div{display:flex;gap:10px}
+.area-road-actions .text-btn{font-size:10px;color:#168b76}
+.area-road-list{display:grid;gap:3px;max-height:280px;overflow:auto;padding:2px 3px 2px 0;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#c4d9d1 transparent}
+.area-road-row{display:flex;align-items:center;gap:7px;padding:7px 6px;border:1px solid transparent;border-radius:8px;transition:background .15s,border-color .15s}
+.area-road-row:hover{background:#f7fbf9}
+.area-road-row.selected{background:#eff8f4;border-color:#d9eee5}
+.area-road-row .area-road-checkbox{display:flex;align-items:center;gap:9px;flex:1;min-width:0;cursor:pointer}
+.area-road-checkbox input{width:15px;height:15px;min-height:15px;accent-color:#168f76;flex:none;margin:0}
+.area-road-checkbox>span{display:grid;gap:3px;min-width:0;flex:1}
+.area-road-checkbox b{font-size:11px;color:#3b5660;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.area-road-checkbox small{font-size:9px;color:#87979c;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.area-road-checkbox strong{font-size:11px;color:#54716a;min-width:22px;text-align:right}
+.area-road-row>.text-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border-radius:7px;color:#168b76;background:#f1f8f5}
+.area-road-row>.text-btn:hover{background:#e2f3ec}
+.area-road-limit-note{margin:7px 3px 2px;padding:7px 8px;border-radius:7px;background:#f7faf9;color:#85969a;font-size:9px;line-height:1.5}
+.selected-road-chips{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding-top:2px}
+@media(max-width:760px){.area-road-menu{position:relative;top:auto;left:auto;right:auto;box-shadow:0 10px 24px #183b3414}.area-road-list{max-height:240px}}
