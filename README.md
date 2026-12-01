@@ -40,7 +40,7 @@ npm run dev
 
 5. Open `http://localhost:5173`. API documentation is at `http://localhost:8000/docs`. The login form starts with a blank password field. Use the local demo password shown in the login card for a local run. In Google Colab, use the password entered in the launcher; it replaces the local default on each launch.
 
-The backend writes to MongoDB when `MONGODB_URI` is set. The startup seeder inserts the synthetic demo sample records into MongoDB collections and preserves existing field records.
+The backend writes to MongoDB when `MONGODB_URI` is set. The startup seeder inserts the synthetic demo sample records into MongoDB collections and preserves existing field records in normal local/Docker deployments. The Colab launcher deliberately drops its temporary app database before each new launch, so the demonstration records are rebuilt from the original seed data every time.
 
 ### Demo login
 
@@ -51,9 +51,9 @@ Change the password before exposing the app to the internet. Set `JWT_SECRET` to
 
 ## Google Colab — one cell
 
-See [`README_COLAB.md`](README_COLAB.md) or copy all of [`colab_launcher.py`](colab_launcher.py) into one Google Colab cell. The cell asks for a public GitHub repository URL, a MongoDB connection URI (MongoDB Atlas is recommended for Colab), a database name, and a strong admin password. It checks the current GPU and VRAM, chooses a Qwen3.5 vision-language model, then launches Ollama and FastAPI, builds the Vite production frontend, serves the static frontend, and creates temporary Cloudflare tunnels.
+See [`README_COLAB.md`](README_COLAB.md) or copy all of [`colab_launcher.py`](colab_launcher.py) into one Google Colab cell. The cell asks for a public GitHub repository URL and a strong admin password. It installs and starts MongoDB Community Server inside the Colab VM, resets the temporary `smartroad_intelligence` database, and lets FastAPI recreate the original synthetic sample data from `backend/app/seed.py`. It also checks the current GPU and VRAM, chooses a Qwen3.5 vision-language model, launches Ollama and FastAPI, builds the Vite production frontend, and creates a temporary Cloudflare Quick Tunnel. No MongoDB Atlas account or database URL is required.
 
-Colab is temporary compute, not production hosting. Use MongoDB Atlas or another reachable MongoDB server for persistent records; Colab cannot connect to MongoDB running only on your own computer. The database URI is never printed. Uploaded images and local model files are not automatically copied to the remote database.
+The Colab database is local and temporary: its files live under `/content/sri-mongodb-data`, are reset on each cell execution, and disappear when the Colab runtime is deleted. This is intended for disposable demonstrations, not persistent records or production hosting.
 
 ## Optional data and AI integrations
 
@@ -113,7 +113,7 @@ MONGODB_URI=mongodb://localhost:27017
 MONGODB_DATABASE=smartroad_intelligence
 ```
 
-For Colab or another remote runtime, use a reachable MongoDB Atlas URI (`mongodb+srv://...`) and configure the Atlas network access list to allow the runtime to connect. The app creates its collections and indexes at startup and seeds the labelled demonstration records without overwriting existing field records. Keep connection strings private and configure managed backups before production use.
+For Colab, the one-cell launcher installs and starts a temporary local MongoDB Community Server at `mongodb://127.0.0.1:27017`. It uses `/content/sri-mongodb-data` and drops/reseeds `smartroad_intelligence` on each cell run. The Colab runtime is disposable, so database records disappear when that runtime is deleted. For persistent remote deployments, configure a reachable MongoDB Atlas URI and managed backups.
 
 The SQLAlchemy/SQLite compatibility path remains only for the automated test suite; normal project deployments should set `MONGODB_URI` and use MongoDB.
 

@@ -3,7 +3,7 @@
 ## Run modes
 
 - **Local:** FastAPI on port 8000, Vite development server on port 5173, MongoDB Community Server or MongoDB Atlas.
-- **Google Colab:** clone the user's GitHub repository, connect to the supplied MongoDB deployment, choose an Ollama model using currently free NVIDIA VRAM, run FastAPI, build the production Vite assets, serve them from the API process, and expose the UI/API with a temporary Cloudflare Quick Tunnel.
+- **Google Colab:** clone the user's GitHub repository, install/start a temporary local MongoDB Community Server, reset and reseed the demo database, choose an Ollama model using currently free NVIDIA VRAM, run FastAPI, build the production Vite assets, serve them from the API process, and expose the UI/API with a temporary Cloudflare Quick Tunnel.
 - **Docker Compose:** MongoDB, Ollama, FastAPI and Nginx frontend, with persistent volumes for database, model cache, imported road graph and citizen photos.
 
 ## Roles
@@ -18,7 +18,7 @@ All public temporary tunnels are internet-accessible. Use only synthetic data in
 
 ## Persistence
 
-MongoDB stores application entities and the active OSM graph snapshot in separate collections. The Colab MongoDB database remains available independently of the Colab VM, but uploaded citizen photos, downloaded Ollama models and the file-based OSM cache live on the temporary VM. The Docker configuration uses persistent Docker volumes. A durable private object-storage service must be integrated before relying on photo persistence outside that deployment.
+MongoDB stores application entities and the active OSM graph snapshot in separate collections. In Colab, `mongod` runs locally on `127.0.0.1:27017` and stores files under `/content/sri-mongodb-data`. The launcher drops the app database before each cell execution; FastAPI's startup seeder then restores the original sample dataset. The graph cache and uploaded files are also cleared on each launcher run. All Colab data is temporary and disappears when the runtime is deleted. The Docker configuration uses persistent Docker volumes. A durable private object-storage service must be integrated before relying on photo persistence outside that deployment.
 
 ## AI request flow
 

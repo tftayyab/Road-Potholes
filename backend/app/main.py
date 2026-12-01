@@ -53,7 +53,7 @@ async def lifespan(application: FastAPI):
         ensure_schema_extensions()
     load_graph_cache()
     with SessionLocal() as db:
-        # The managed database keeps an imported OSM network available after a Colab VM restarts.
+        # A persistent MongoDB deployment can keep an imported OSM network available across app restarts.
         snapshot = db.get(NetworkSnapshot, "active")
         if snapshot and snapshot.payload:
             load_graph_payload(snapshot.payload)

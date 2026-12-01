@@ -1,7 +1,8 @@
 # Paste this entire file into ONE Google Colab cell.
-# It clones your GitHub repository, connects to MongoDB,
-# checks the runtime GPU, selects a vision-capable Ollama model, and launches API + UI.
-import os, re, sys, time, shutil, subprocess, secrets, getpass
+# Paste this entire file into ONE Google Colab cell.
+# It clones your GitHub repository, starts a temporary local MongoDB server,
+# resets and reseeds the demo database, checks the runtime GPU, installs Ollama, and launches API + UI.
+import os, re, sys, time, shutil, subprocess, secrets, getpass, platform
 from pathlib import Path
 
 try:
@@ -11,19 +12,16 @@ except ImportError:
     import requests
 from IPython.display import display, HTML
 
-print("ROAD INTELLIGENCE — MONGODB + OLLAMA GOOGLE COLAB LAUNCHER")
+print("ROAD INTELLIGENCE — TEMPORARY LOCAL MONGODB + OLLAMA GOOGLE COLAB LAUNCHER")
 repo_url = input("GitHub repository URL: ").strip()
 if not re.match(r"^https://github\.com/[^/]+/[^/]+(?:\.git)?/?$", repo_url):
     raise ValueError("Enter a GitHub repository URL such as https://github.com/username/SmartRoadIntelligence")
 branch = input("Branch name (press Enter for the repository default): ").strip()
 use_upstream_detector = input("Also install the pretrained RDD-YOLO road-damage model from GitHub? [Y/n]: ").strip().lower() not in ("n", "no")
 github_token = getpass.getpass("GitHub token (optional; only needed for a private repository): ").strip()
-mongo_uri = getpass.getpass("MongoDB URI (MongoDB Atlas is recommended for Colab): ").strip()
-if not (mongo_uri.startswith("mongodb://") or mongo_uri.startswith("mongodb+srv://")):
-    raise ValueError("Enter a MongoDB URI beginning with mongodb:// or mongodb+srv://. A MongoDB server running only on your computer is not reachable from Colab.")
-mongo_database = input("MongoDB database name [smartroad_intelligence]: ").strip() or "smartroad_intelligence"
-if not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", mongo_database):
-    raise ValueError("Use a MongoDB database name with 1–63 letters, numbers, underscores or hyphens.")
+# The database is deliberately local to this Colab VM. No Atlas URI or database credentials are needed.
+mongo_uri = "mongodb://127.0.0.1:27017"
+mongo_database = "smartroad_intelligence"
 admin_password = getpass.getpass("Set a strong admin password for this Colab session (12+ characters): ").strip()
 if len(admin_password) < 12:
     raise ValueError("Use an admin password with at least 12 characters. It will not be printed.")
@@ -52,8 +50,12 @@ for log_name in ("backend_log", "frontend_log"):
 
 WORKDIR = Path("/content/SmartRoadIntelligence")
 DATA_DIR = Path("/content/sri-data")
+# Start each cell execution with a clean app-file workspace: demo graph cache and uploads
+# from an earlier run must not leak into the freshly seeded demonstration session.
+if DATA_DIR.exists():
+    shutil.rmtree(DATA_DIR)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-# Reuse the checkout if the cell is rerun in the same live runtime; keep uploads and OSM cache outside Git.
+# Reuse the checkout if the cell is rerun in the same live runtime; app data stays outside Git.
 clone_env = os.environ.copy()
 clone_env["GIT_TERMINAL_PROMPT"] = "0"
 askpass_path = Path("/content/sri-git-askpass.sh")
@@ -420,11 +422,135 @@ env["CORS_ORIGINS"] = "*"
 env["PYTHONUNBUFFERED"] = "1"
 
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "backend/requirements.txt"], cwd=WORKDIR, check=True)
-# Verify MongoDB credentials/network access before starting FastAPI. The URI is never printed.
+
+# Install MongoDB Community Server inside the Colab VM and run mongod locally.
+# Its files live under /content, not on an external/managed database service.
 from pymongo import MongoClient
-mongo_client_check = MongoClient(mongo_uri, serverSelectionTimeoutMS=15000, connectTimeoutMS=15000, tz_aware=True)
+
+MONGO_DATA_DIR = Path("/content/sri-mongodb-data")
+MONGO_LOG_PATH = Path("/content/sri-mongod.log")
+MONGO_URI = "mongodb://127.0.0.1:27017"
+MONGO_DB_NAME = "smartroad_intelligence"
+
+
+def _local_mongo_client(timeout_ms=2500):
+    return MongoClient(
+        MONGO_URI,
+        serverSelectionTimeoutMS=timeout_ms,
+        connectTimeoutMS=timeout_ms,
+        tz_aware=True,
+    )
+
+
+def install_local_mongodb():
+    """Install the official MongoDB 8.0 server package for the Colab Ubuntu release."""
+    release = {}
+    try:
+        release = platform.freedesktop_os_release()
+    except Exception:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                release[key] = value.strip().strip('"')
+    distro = release.get("ID", "").lower()
+    codename = release.get("VERSION_CODENAME") or release.get("UBUNTU_CODENAME") or ""
+    machine = platform.machine().lower()
+    apt_arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
+    supported_codenames = {"focal", "jammy", "noble"}
+    if distro != "ubuntu" or codename not in supported_codenames or not apt_arch:
+        raise RuntimeError(
+            f"This temporary MongoDB installer supports Ubuntu 20.04/22.04/24.04 on x86_64 or ARM64; "
+            f"detected distro={distro!r}, codename={codename!r}, architecture={machine!r}."
+        )
+
+    print(f"Installing official MongoDB 8.0 Community Server for Ubuntu {codename} ({apt_arch})...")
+    subprocess.run(
+        ["bash", "-lc", "apt-get update -qq && apt-get install -y -qq gnupg curl ca-certificates"],
+        check=True,
+    )
+    subprocess.run(
+        ["bash", "-lc",
+         "curl -fsSL https://pgp.mongodb.com/server-8.0.asc | "
+         "gpg --dearmor --batch --yes -o /usr/share/keyrings/mongodb-server-8.0.gpg"],
+        check=True,
+    )
+    repo_file = Path("/etc/apt/sources.list.d/mongodb-org-8.0.list")
+    repo_file.write_text(
+        f"deb [ arch={apt_arch} signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] "
+        f"https://repo.mongodb.org/apt/ubuntu {codename}/mongodb-org/8.0 multiverse\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["apt-get", "update", "-qq"], check=True)
+    subprocess.run(["apt-get", "install", "-y", "-qq", "mongodb-org-server"], check=True)
+
+
+def ensure_local_mongodb():
+    """Reuse this notebook's mongod on reruns, or install/start it on a fresh Colab VM."""
+    global mongo_process
+    probe = _local_mongo_client(timeout_ms=1200)
+    try:
+        probe.admin.command("ping")
+        print("Local MongoDB is already running at 127.0.0.1:27017.")
+        probe.close()
+        return
+    except Exception:
+        probe.close()
+
+    if not shutil.which("mongod"):
+        install_local_mongodb()
+    mongod_binary = shutil.which("mongod")
+    if not mongod_binary:
+        raise RuntimeError("MongoDB package installed, but the mongod executable was not found.")
+
+    # Package post-install scripts may have attempted to start the default service.
+    # Stop that service before launching our dedicated, Colab-temporary dbPath.
+    subprocess.run(
+        ["bash", "-lc", "(service mongod stop >/dev/null 2>&1 || true); (pkill -TERM -x mongod >/dev/null 2>&1 || true)"],
+        check=False,
+    )
+    time.sleep(2)
+    subprocess.run(["bash", "-lc", "pkill -KILL -x mongod >/dev/null 2>&1 || true"], check=False)
+
+    MONGO_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    mongo_process = subprocess.Popen(
+        [
+            mongod_binary,
+            "--dbpath", str(MONGO_DATA_DIR),
+            "--bind_ip", "127.0.0.1",
+            "--port", "27017",
+            "--logpath", str(MONGO_LOG_PATH),
+            "--logappend",
+            "--wiredTigerCacheSizeGB", "0.5",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    globals()["mongo_process"] = mongo_process
+
+    for _ in range(45):
+        try:
+            ready_client = _local_mongo_client(timeout_ms=2000)
+            ready_client.admin.command("ping")
+            ready_client.close()
+            print("Temporary local MongoDB started successfully at 127.0.0.1:27017.")
+            print("MongoDB data directory:", MONGO_DATA_DIR, "| log:", MONGO_LOG_PATH)
+            return
+        except Exception:
+            if mongo_process.poll() is not None:
+                detail = MONGO_LOG_PATH.read_text(errors="ignore")[-5000:] if MONGO_LOG_PATH.exists() else "No MongoDB log was created."
+                raise RuntimeError(f"mongod exited with code {mongo_process.returncode}.\n{detail}")
+            time.sleep(2)
+    detail = MONGO_LOG_PATH.read_text(errors="ignore")[-5000:] if MONGO_LOG_PATH.exists() else "No MongoDB log was created."
+    raise RuntimeError(f"Local MongoDB did not become ready on port 27017.\n{detail}")
+
+
+ensure_local_mongodb()
+mongo_client_check = _local_mongo_client(timeout_ms=15000)
 mongo_client_check.admin.command("ping")
-print("MongoDB connection verified | database:", mongo_database)
+# A clean database at every launch restores the exact synthetic sample data
+# through backend/app/seed.py when FastAPI's lifespan starts.
+mongo_client_check.drop_database(MONGO_DB_NAME)
+print("Fresh local MongoDB database prepared:", MONGO_DB_NAME)
 mongo_client_check.close()
 subprocess.run([sys.executable, "-m", "compileall", "-q", "backend/app", "backend/train_vibration_model.py"],
                cwd=WORKDIR, check=True)
@@ -485,6 +611,18 @@ missing_api_paths = required_api_paths - openapi_paths
 if missing_api_paths:
     raise RuntimeError("Backend is missing required endpoints: " + ", ".join(sorted(missing_api_paths)))
 print("Backend API contract check passed.")
+# The database was intentionally dropped above; these counts prove the original
+# synthetic sample records were recreated by backend/app/seed.py on this launch.
+seed_check = _local_mongo_client(timeout_ms=10000)
+seed_db = seed_check[MONGO_DB_NAME]
+seed_counts = {name: seed_db[name].count_documents({}) for name in (
+    "users", "road_segments", "defects", "sensor_observations",
+    "sensor_window_events", "citizen_reports", "repairs", "devices", "infrastructure_layers"
+)}
+seed_check.close()
+print("Fresh demo-data collection counts:", seed_counts)
+if seed_counts.get("users", 0) < 1 or seed_counts.get("road_segments", 0) < 1:
+    raise RuntimeError("MongoDB started, but the seeded demo dataset was not recreated. Check /content/sri-backend.log.")
 # Verify the bundled utility sample is served by the same FastAPI origin.
 utility_sample = requests.get("http://127.0.0.1:8000/demo-utility-layers/demo-water-lines.geojson", timeout=10)
 utility_sample.raise_for_status()
@@ -614,16 +752,16 @@ print("Backend-to-Ollama generation:", f"VERIFIED ({ollama_backend_model})" if o
 print("Free-form AI Q&A route:", "VERIFIED" if ollama_question_verified else "NOT VERIFIED — see the backend and Ollama logs")
 print("YOLO road-damage detector:", Path(env["YOLO_MODEL_PATH"]).name if env.get("YOLO_MODEL_PATH") else "not available")
 print("Ollama reports and image review:", (ollama_backend_model or model) if ollama_backend_verified else "not confirmed (dashboard remains available)")
-print("Database: MongoDB | database:", mongo_database, "| seeded demo records are stored in MongoDB collections")
+print("Database: temporary local MongoDB | database:", MONGO_DB_NAME, "| demo seed is recreated on every cell run")
 print("Admin email: admin@smartroad.local")
 print("Admin password: the password you entered above (hidden)")
 print("Frontend:", ui_url)
 print("Backend API:", api_url + "/api")
 print("API docs:", api_url + "/docs")
 print("Deployment mode: one origin (frontend + API + demo evidence)")
-print("Keep this Colab runtime running while using the app. Quick Tunnel URLs change when the cell runs again.")
+print("Keep this Colab runtime running while using the app. MongoDB data is temporary and is removed when the Colab runtime is deleted. Re-running this cell resets and reseeds the demo database. Quick Tunnel URLs change on each run.")
 display(HTML(f'''<div style="font-family:Arial;padding:14px;border:1px solid #dbe8e4;border-radius:12px">
 <h3 style="margin:0 0 12px;color:#176f60">Smart Road Intelligence is running</h3>
 <p><a href="{ui_url}" target="_blank">Open RoadIntel dashboard</a></p>
 <p><a href="{api_url}/docs" target="_blank">Open API documentation</a></p>
-<p style="color:#63736e;font-size:13px">Do not share these public temporary links or your database credentials.</p></div>'''))
+<p style="color:#63736e;font-size:13px">This demo uses a temporary MongoDB server inside Colab. Database changes are reset on each cell run and removed when the runtime is deleted. Do not share the public temporary link.</p></div>'''))

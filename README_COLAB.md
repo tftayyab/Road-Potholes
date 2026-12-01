@@ -3,8 +3,8 @@
 1. Upload the complete project contents to your GitHub repository root (or make the repository private and provide a GitHub token when asked).
 2. In Google Colab, select **Runtime → Change runtime type → GPU** when one is available.
 3. Copy the entire `colab_launcher.py` file into a single Colab code cell and run it.
-4. Enter the GitHub repository URL and optional branch name. The cell asks whether to fetch a pretrained road-damage checkpoint from the public RDD-YOLO GitHub repository (you can answer `n` to skip it). Then enter an optional GitHub token, MongoDB connection URI and database name and a strong administrator password. The token, database URL and password are requested with hidden input.
-5. The cell clones/pulls your app, checks free GPU VRAM, selects a vision-capable Qwen3.5 model, installs Ollama, and optionally downloads an RDD-YOLO checkpoint plus its inference dependency. It verifies Node.js 20+ and npm before dependency installation, starts FastAPI, builds the optimized Vite frontend, verifies that `frontend/dist/index.html` exists, serves only a successful production build, and creates temporary Cloudflare Quick Tunnels. A frontend build failure now stops the dashboard launch with the Vite error visible instead of publishing a broken page.
+4. Enter the GitHub repository URL and optional branch name. The cell asks whether to fetch a pretrained road-damage checkpoint from the public RDD-YOLO GitHub repository (you can answer `n` to skip it). Then enter an optional GitHub token and a strong administrator password. No MongoDB URI or Atlas credentials are requested: the cell installs and starts a local MongoDB server inside the Colab runtime.
+5. The cell clones/pulls your app, installs and starts `mongod` locally, drops the temporary `smartroad_intelligence` database, and then starts FastAPI. FastAPI's existing startup seed routine recreates the original demo roads, defects, devices, reports, sensor events, repairs and utility layers. The launcher also checks free GPU VRAM, selects a vision-capable Qwen3.5 model, installs Ollama, and optionally downloads an RDD-YOLO checkpoint plus its inference dependency. It verifies Node.js 20+ and npm, builds the optimized Vite frontend, checks that `frontend/dist/index.html` exists, and creates a temporary Cloudflare Quick Tunnel. A frontend build failure stops the dashboard launch rather than publishing a broken page.
 
 **Important after updating the project:** replace the old files in your GitHub repository (`https://github.com/tftayyab/Road-Potholes.git`) with the complete contents of the latest project ZIP and push the commit. The Colab cell clones the GitHub repository; it does not automatically read a ZIP left on your computer. Then rerun the updated notebook. The new launcher tries the normal Ollama installer, falls back to the official Linux archive if the installer fails, starts `ollama serve`, downloads a model and tests a real reply. Diagnostics are saved to `/content/ollama-install.log` and `/content/ollama-server.log`.
 
@@ -31,10 +31,10 @@ YOLO predictions can be saved from Image Lab to the defect review queue only whe
 
 ## Database and uploads
 
-- The Colab launcher requires a MongoDB URI beginning with `mongodb://` or `mongodb+srv://`; MongoDB Atlas is recommended. It also asks for the database name, defaulting to `smartroad_intelligence`. There is no SQLite fallback in the Colab launcher.
-- A MongoDB server bound only to `localhost` on your own computer is not reachable from Colab. Use an Atlas cluster or another MongoDB host that accepts connections from the Colab runtime. For Atlas, create a database user, configure the cluster network access list, and percent-encode special characters in the username/password portion of the URI.
-- The sample roads, defects, users, sensor readings, repairs, reports and utility layers are seeded into MongoDB collections. They are synthetic demonstration records, not verified municipal observations. Existing non-demo records are preserved by the startup seeder.
-- Uploaded citizen road photos are stored in `/content/sri-data/uploads` during the Colab session. They are **not** stored inside MongoDB and are lost when the Colab VM is deleted. For persistent photo storage, configure durable private object storage; the MongoDB URI does not store image files automatically.
+- The Colab launcher installs the official MongoDB Community Server package inside the Colab VM and starts `mongod` bound to `127.0.0.1:27017`. It uses the `smartroad_intelligence` database; no Atlas account, URI or password is required.
+- MongoDB's data files live under `/content/sri-mongodb-data`. On every execution of the one-cell launcher, the app database is dropped before FastAPI starts. The existing `backend/app/seed.py` startup routine then recreates the original sample roads, defects, users, sensor readings, repairs, reports, devices and utility layers. This guarantees a clean sample dataset every run rather than retaining earlier manual edits.
+- The Colab launcher also recreates `/content/sri-data` on each run, clearing the file-based OSM cache and uploaded photos. All these files are temporary and disappear when the Colab runtime is deleted or reset. Closing only the browser tab does not necessarily terminate the Colab runtime immediately.
+- These are synthetic demonstration records, not verified municipal observations. Do not use this disposable Colab database for real field records or production. There is no SQLite fallback or external database dependency in the Colab launcher.
 
 ## Security and access
 
@@ -45,10 +45,10 @@ The cell asks for a new admin password, generates a temporary JWT signing secret
 1. Open the same Colab notebook and select a GPU runtime if available.
 2. Run the same cell again.
 3. Enter the same GitHub repository URL and branch.
-4. Re-enter the MongoDB URI and a new administrator password.
+4. Enter a new administrator password. The cell starts a fresh temporary local MongoDB database and reloads the sample data.
 5. Open the newly printed dashboard URL.
 
-The GitHub repository stores the application code. An external MongoDB database stores database records. The Colab VM stores temporary uploaded files, cached OSM graph data and Ollama model files. Keep the runtime running while using the app.
+The GitHub repository stores the application code. MongoDB, database records, uploaded files, cached OSM data and Ollama model files all run inside the Colab VM. The database is reset every time the cell is executed and all local runtime data is lost when the Colab runtime is deleted. Keep the runtime running while using the app.
 
 ## New map, weather and utility-map features
 
@@ -106,7 +106,7 @@ Area, route and overall executive reports are started as background jobs. The br
 
 ## MongoDB collections and local development
 
-The backend stores the same project data in MongoDB collections: `users`, `road_segments`, `defects`, `sensor_observations`, `sensor_window_events`, `citizen_reports`, `repairs`, `ignore_rules`, `devices`, `audit_logs`, `network_snapshots` and `infrastructure_layers`. The seed routine inserts the starter sample data into these collections and avoids overwriting existing real records. For local development, run MongoDB Community Server and configure `MONGODB_URI=mongodb://localhost:27017` plus `MONGODB_DATABASE=smartroad_intelligence` in `backend/.env`. In Colab, enter a MongoDB Atlas URI or another MongoDB service that is publicly reachable from the Colab runtime.
+The backend stores the same project data in MongoDB collections: `users`, `road_segments`, `defects`, `sensor_observations`, `sensor_window_events`, `citizen_reports`, `repairs`, `ignore_rules`, `devices`, `audit_logs`, `network_snapshots` and `infrastructure_layers`. The seed routine inserts the starter sample data into these collections and avoids overwriting existing real records. For local development, run MongoDB Community Server and configure `MONGODB_URI=mongodb://localhost:27017` plus `MONGODB_DATABASE=smartroad_intelligence` in `backend/.env`. In Colab, the one-cell launcher starts a temporary MongoDB Community Server locally and reseeds the database each time it runs; no external MongoDB service is used.
 
 ## Free-form Ollama questions
 
