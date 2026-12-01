@@ -2,7 +2,7 @@
 # Paste this entire file into ONE Google Colab cell.
 # It clones your GitHub repository, starts a temporary local MongoDB server,
 # resets and reseeds the demo database, checks the runtime GPU, installs Ollama, and launches API + UI.
-import os, re, sys, time, shutil, subprocess, secrets, getpass, platform
+import os, re, sys, time, shutil, subprocess, secrets, getpass, platform, tarfile
 from pathlib import Path
 
 try:
@@ -134,16 +134,12 @@ if use_upstream_detector:
             subprocess.run(["git", "sparse-checkout", "set", "models/weights", "rdd_yolo"], cwd=RDD_ROOT, check=True)
         # Ensure Git LFS assets are materialised rather than leaving small pointer files.
         lfs_check = subprocess.run(["git", "lfs", "version"], capture_output=True, text=True)
-        if lfs_check.returncode != 0:
-            try:
-                subprocess.run(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq git-lfs"],
-                               check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
-        if subprocess.run(["git", "lfs", "version"], capture_output=True).returncode == 0:
+        if lfs_check.returncode == 0:
             subprocess.run(["git", "lfs", "install"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(["git", "lfs", "pull"], cwd=RDD_ROOT, check=False,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            print("Git LFS is not installed in this Colab image; continuing with any checkpoint already present in the repository.")
         candidates = [p for p in (RDD_ROOT / "models" / "weights").rglob("*.pt")
                       if p.is_file() and p.stat().st_size > 5 * 1024 * 1024]
         if candidates:
@@ -157,9 +153,8 @@ if use_upstream_detector:
         print("WARNING: RDD-YOLO could not be downloaded:", exc)
         print("The rest of the application will still run; Ollama vision remains available.")
 
-# Ollama is essential for report generation. Install it robustly and verify an actual model reply.
-# The upstream installer is attempted first; if that script fails, use Ollama's documented
-# manual Linux archive installation. Logs are kept under /content for diagnosis.
+# Ollama is essential for report generation. Install the official Linux archive without apt/zstd CLI,
+# start its local API server, and prove that a vision-language model can generate a real answer.
 ollama_process = globals().get("ollama_process")
 ollama_ready = False
 ollama_log_path = Path("/content/ollama-install.log")
@@ -171,83 +166,116 @@ def ollama_log(message):
     ollama_log_lines.append(str(message))
     ollama_log_path.write_text("\n".join(ollama_log_lines) + "\n", encoding="utf-8")
 
-def run_install_command(command, label, timeout=900):
+def _download_large_archive(url, destination, minimum_bytes, label, timeout=2400):
+    """Download with retries; reuse a complete archive from a failed earlier Colab run."""
+    destination = Path(destination)
+    if destination.exists() and destination.stat().st_size >= minimum_bytes:
+        ollama_log(f"[{label}] reusing cached archive ({destination.stat().st_size / (1024**2):.0f} MiB).")
+        return destination
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.unlink(missing_ok=True)
+    if not shutil.which("curl"):
+        raise RuntimeError("curl is required to download the official Linux archive, but it is not installed.")
+    command = [
+        "curl", "-fL", "--retry", "5", "--retry-delay", "3", "--connect-timeout", "30",
+        "--output", str(destination), url,
+    ]
+    result = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=timeout, check=False)
+    if result.returncode != 0 or not destination.exists() or destination.stat().st_size < minimum_bytes:
+        detail = (result.stdout or "").strip()[-6000:]
+        destination.unlink(missing_ok=True)
+        raise RuntimeError(f"{label} download failed (exit {result.returncode}). {detail}")
+    ollama_log(f"[{label}] downloaded {destination.stat().st_size / (1024**2):.0f} MiB.")
+    return destination
+
+
+def _import_zstandard():
+    """Get the Python wheel; this avoids apt and the missing system zstd executable."""
     try:
-        result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as exc:
-        ollama_log(f"[{label}] timed out after {timeout} seconds; continuing to the fallback path.")
-        output = exc.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode("utf-8", errors="replace")
-        if output.strip():
-            ollama_log(output[-12000:])
-        return False
-    except OSError as exc:
-        ollama_log(f"[{label}] could not run: {exc}")
-        return False
-    ollama_log(f"[{label}] exit code: {result.returncode}")
-    output = (result.stdout or "").strip()
-    if output:
-        ollama_log(output[-12000:])
-    return result.returncode == 0
+        import zstandard
+        return zstandard
+    except ImportError:
+        ollama_log("Installing the Python zstandard wheel with pip (no apt packages are needed)...")
+        install = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--prefer-binary", "zstandard"],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600, check=False,
+        )
+        if install.returncode != 0:
+            raise RuntimeError("Could not install the Python zstandard wheel from PyPI: " + (install.stdout or "")[-5000:])
+        import zstandard
+        return zstandard
+
+
+def _extract_ollama_archive(archive_path, destination="/usr"):
+    """Stream-extract Ollama's official .tar.zst without buffering its 1+ GB contents."""
+    zstandard = _import_zstandard()
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    ollama_log("Extracting the official Ollama .tar.zst with Python streaming decompression...")
+    try:
+        with Path(archive_path).open("rb") as compressed:
+            with zstandard.ZstdDecompressor().stream_reader(compressed) as decompressed:
+                with tarfile.open(fileobj=decompressed, mode="r|") as archive:
+                    for member in archive:
+                        # Reject paths that could escape /usr; the official archive uses bin/ and lib/.
+                        member_path = (destination / member.name).resolve()
+                        if not member_path.is_relative_to(destination.resolve()):
+                            raise RuntimeError(f"Unsafe path in Ollama archive: {member.name}")
+                        archive.extract(member, path=destination, filter="data")
+    except Exception as exc:
+        raise RuntimeError(f"Could not decompress/extract the Ollama archive: {type(exc).__name__}: {exc}") from exc
+    binary_candidates = (Path("/usr/bin/ollama"), Path("/usr/local/bin/ollama"), Path("/usr/ollama"))
+    binary = next((candidate for candidate in binary_candidates if candidate.is_file()), None)
+    if binary is None:
+        raise RuntimeError("The Ollama archive extracted, but its bin/ollama executable was not found under /usr.")
+    os.chmod(binary, 0o755)
+    return str(binary)
+
 
 def install_ollama():
+    """Install the official Ollama Linux archive without depending on apt or zstd CLI."""
+    architecture = platform.machine().lower()
+    archive_arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(architecture)
+    if not archive_arch:
+        raise RuntimeError(f"Ollama does not provide a supported Linux archive for {architecture!r}.")
+
     existing_binary = shutil.which("ollama")
     if existing_binary:
         existing_check = subprocess.run([existing_binary, "--version"], text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, check=False)
         if existing_check.returncode == 0:
             ollama_log("Ollama binary already exists: " + existing_binary + " | " + (existing_check.stdout or "").strip())
-            return
-        ollama_log("An existing Ollama executable failed its version check; replacing it with the official package.")
+            return existing_binary
+        ollama_log("An existing Ollama executable failed its version check; replacing it with the official archive.")
         try:
             Path(existing_binary).unlink()
         except OSError as exc:
-            ollama_log("Could not remove the broken executable; manual installation may overwrite it: " + str(exc))
-    # zstd is required by the official .tar.zst manual-install fallback.
-    run_install_command(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq curl zstd"],
-                        "Install curl and zstd", timeout=900)
-    installer_path = Path("/content/ollama-install.sh")
-    downloaded = run_install_command(["bash", "-lc", f"curl -fL --retry 4 --retry-delay 2 https://ollama.com/install.sh -o {installer_path}"],
-                                     "Download official installer", timeout=180)
-    if downloaded and installer_path.exists():
-        if run_install_command(["bash", str(installer_path)], "Run official installer", timeout=1200) and shutil.which("ollama"):
-            ollama_log("Official Ollama installer completed successfully.")
-            return
-        ollama_log("Official installer failed or did not place the Ollama binary; trying the official manual package.")
-    archive_path = Path("/content/ollama-linux-amd64.tar.zst")
-    downloaded_package = run_install_command(["bash", "-lc", f"curl -fL --retry 4 --retry-delay 2 https://ollama.com/download/ollama-linux-amd64.tar.zst -o {archive_path}"],
-                               "Download official Linux .tar.zst package", timeout=1200)
-    extracted = False
-    if downloaded_package:
-        extracted = run_install_command(["bash", "-lc", f"tar --zstd -xf {archive_path} -C /usr"],
-                                        "Extract official Linux .tar.zst package", timeout=900)
-        if not extracted:
-            # Some Colab tar builds do not have zstd support enabled. The zstd CLI
-            # fallback performs the decompression and sends the stream to tar.
-            extracted = run_install_command(["bash", "-lc", f"zstd -d -c {archive_path} | tar -xf - -C /usr"],
-                                            "Extract with zstd command fallback", timeout=900)
-    if not extracted:
-        # The current installer script also supports the .tgz archive on systems
-        # where the zstd package is unavailable or the .tar.zst asset cannot be fetched.
-        tgz_path = Path("/content/ollama-linux-amd64.tgz")
-        downloaded_tgz = run_install_command(["bash", "-lc", f"curl -fL --retry 4 --retry-delay 2 https://ollama.com/download/ollama-linux-amd64.tgz -o {tgz_path}"],
-                                             "Download official Linux .tgz fallback", timeout=1200)
-        if downloaded_tgz:
-            extracted = run_install_command(["bash", "-lc", f"tar -xzf {tgz_path} -C /usr"],
-                                            "Extract official Linux .tgz package", timeout=900)
-    if not extracted:
-        raise RuntimeError("Could not download or extract Ollama's official Linux package; see /content/ollama-install.log")
-    binary = shutil.which("ollama") or next((str(p) for p in (Path("/usr/bin/ollama"), Path("/usr/local/bin/ollama")) if p.exists()), None)
-    if not binary:
-        raise RuntimeError("Ollama was extracted, but the executable was not found; see /content/ollama-install.log")
-    os.chmod(binary, 0o755)
-    ollama_log("Manual Ollama installation completed: " + binary)
+            ollama_log("Could not remove the broken executable; extraction will overwrite it: " + str(exc))
+
+    # Install the small Python decompressor before fetching Ollama's 1+ GB archive.
+    # If PyPI is temporarily unavailable, fail early rather than wasting the large download.
+    _import_zstandard()
+    archive_name = f"ollama-linux-{archive_arch}.tar.zst"
+    archive_path = Path("/content") / archive_name
+    archive_url = f"https://ollama.com/download/{archive_name}"
+    # The user's failed run already downloaded this entire archive. Reuse it instead of
+    # downloading another 1.5 GB when this corrected cell is run in the same runtime.
+    _download_large_archive(archive_url, archive_path, minimum_bytes=100 * 1024 * 1024,
+                            label="Official Ollama Linux archive", timeout=3600)
+    binary = _extract_ollama_archive(archive_path, destination="/usr")
+    check = subprocess.run([binary, "--version"], text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=45, check=False)
+    if check.returncode != 0:
+        raise RuntimeError("Ollama was extracted but failed its --version check: " + (check.stdout or "")[-3000:])
+    ollama_log("Official Ollama installation completed: " + binary + " | " + (check.stdout or "").strip())
+    # Free the large compressed archive after a verified successful extraction.
+    archive_path.unlink(missing_ok=True)
+    return binary
 
 try:
-    install_ollama()
-    ollama_executable = shutil.which("ollama") or next((str(p) for p in (Path("/usr/bin/ollama"), Path("/usr/local/bin/ollama")) if p.exists()), None)
+    ollama_executable = install_ollama()
+    ollama_executable = shutil.which("ollama") or ollama_executable
     if not ollama_executable:
         raise RuntimeError("Ollama installation completed but no executable is on PATH. See /content/ollama-install.log")
     version_result = subprocess.run([ollama_executable, "--version"], text=True, stdout=subprocess.PIPE,
@@ -361,9 +389,13 @@ try:
 except Exception as exc:
     ollama_ready = False
     model = ""
-    print("WARNING: Ollama setup was not completed:", exc)
-    print("The dashboard and backend will still start, but AI report and vision features will be unavailable.")
-    print("Diagnostic logs: /content/ollama-install.log and /content/ollama-server.log")
+    print("\nFATAL: Ollama setup did not pass its installation/model-generation checks.")
+    print("Install log: /content/ollama-install.log")
+    print("Server log: /content/ollama-server.log")
+    raise RuntimeError(
+        "Ollama is required for this deployment, so the launcher stopped instead of publishing an AI-disabled dashboard. "
+        f"Root cause: {type(exc).__name__}: {exc}"
+    ) from exc
 
 # Colab normally includes Node.js. This block is safe to run by itself too:
 # initialise the flag before the try/except so NameError cannot occur.
@@ -381,14 +413,11 @@ def get_node_major_version():
 node_major = get_node_major_version()
 node_ok = node_major is not None and node_major >= 20
 if not node_ok:
-    print("Node.js 20+ is missing or too old. Installing Node.js 22...")
-    subprocess.run(["bash", "-lc",
-                    "set -euo pipefail; curl -fsSL https://deb.nodesource.com/setup_22.x | bash -; apt-get install -y nodejs"],
-                   check=True)
-    node_major = get_node_major_version()
-    node_ok = node_major is not None and node_major >= 20
-if not node_ok:
-    raise RuntimeError("Node.js 20 or newer is required. Re-run the cell after checking the Colab runtime.")
+    raise RuntimeError(
+        "Node.js 20 or newer is required for the React production build. "
+        "This launcher does not use apt because the current Colab apt mirror is unavailable; "
+        "select a standard Colab runtime with Node.js 20+ or install Node.js before rerunning."
+    )
 if not shutil.which("npm"):
     raise RuntimeError("Node.js is installed, but npm is missing. Re-run the Node.js installation step.")
 print("Node.js:", subprocess.check_output(["node", "--version"], text=True).strip(),
@@ -443,7 +472,7 @@ def _local_mongo_client(timeout_ms=2500):
 
 
 def install_local_mongodb():
-    """Install the official MongoDB 8.0 server package for the Colab Ubuntu release."""
+    """Install the official MongoDB Community .tgz directly; do not depend on apt mirrors."""
     release = {}
     try:
         release = platform.freedesktop_os_release()
@@ -452,36 +481,83 @@ def install_local_mongodb():
             if "=" in line:
                 key, value = line.split("=", 1)
                 release[key] = value.strip().strip('"')
+
     distro = release.get("ID", "").lower()
     codename = release.get("VERSION_CODENAME") or release.get("UBUNTU_CODENAME") or ""
     machine = platform.machine().lower()
-    apt_arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
-    supported_codenames = {"focal", "jammy", "noble"}
-    if distro != "ubuntu" or codename not in supported_codenames or not apt_arch:
+    archive_arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
+    ubuntu_platform = {"focal": "ubuntu2004", "jammy": "ubuntu2204", "noble": "ubuntu2404"}.get(codename)
+    if distro != "ubuntu" or not ubuntu_platform or not archive_arch:
         raise RuntimeError(
-            f"This temporary MongoDB installer supports Ubuntu 20.04/22.04/24.04 on x86_64 or ARM64; "
+            "The temporary MongoDB tarball installer supports Ubuntu 20.04/22.04/24.04 on x86_64 or ARM64; "
             f"detected distro={distro!r}, codename={codename!r}, architecture={machine!r}."
         )
 
-    print(f"Installing official MongoDB 8.0 Community Server for Ubuntu {codename} ({apt_arch})...")
-    subprocess.run(
-        ["bash", "-lc", "apt-get update -qq && apt-get install -y -qq gnupg curl ca-certificates"],
-        check=True,
-    )
-    subprocess.run(
-        ["bash", "-lc",
-         "curl -fsSL https://pgp.mongodb.com/server-8.0.asc | "
-         "gpg --dearmor --batch --yes -o /usr/share/keyrings/mongodb-server-8.0.gpg"],
-        check=True,
-    )
-    repo_file = Path("/etc/apt/sources.list.d/mongodb-org-8.0.list")
-    repo_file.write_text(
-        f"deb [ arch={apt_arch} signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] "
-        f"https://repo.mongodb.org/apt/ubuntu {codename}/mongodb-org/8.0 multiverse\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["apt-get", "update", "-qq"], check=True)
-    subprocess.run(["apt-get", "install", "-y", "-qq", "mongodb-org-server"], check=True)
+    mongodb_version = "8.0.38"
+    archive_name = f"mongodb-linux-{archive_arch}-{ubuntu_platform}-{mongodb_version}.tgz"
+    archive_path = Path("/content") / archive_name
+    archive_url = f"https://fastdl.mongodb.org/linux/{archive_name}"
+    install_root = Path("/content/sri-mongodb-install")
+    install_root.mkdir(parents=True, exist_ok=True)
+    mongod_binary = None
+
+    # Reuse a previously extracted binary if the notebook is being rerun in the same runtime.
+    existing = list(install_root.glob("mongodb-linux-*/bin/mongod"))
+    if existing:
+        mongod_binary = existing[0]
+    else:
+        print(f"Downloading official MongoDB Community {mongodb_version} tarball for {ubuntu_platform} ({archive_arch})...")
+        if archive_path.exists() and archive_path.stat().st_size < 20 * 1024 * 1024:
+            archive_path.unlink()
+        if not archive_path.exists():
+            command = [
+                "curl", "-fL", "--retry", "5", "--retry-delay", "3", "--connect-timeout", "30",
+                "--output", str(archive_path), archive_url,
+            ]
+            result = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=2400, check=False)
+            if result.returncode != 0 or not archive_path.exists() or archive_path.stat().st_size < 20 * 1024 * 1024:
+                archive_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    "Could not download MongoDB's official tarball. "
+                    f"URL: {archive_url}\n{(result.stdout or '')[-5000:]}"
+                )
+        print(f"MongoDB archive ready ({archive_path.stat().st_size / (1024**2):.0f} MiB); extracting...")
+        extract_result = subprocess.run(
+            ["tar", "-xzf", str(archive_path), "-C", str(install_root)],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900, check=False,
+        )
+        if extract_result.returncode != 0:
+            raise RuntimeError("MongoDB tarball extraction failed: " + (extract_result.stdout or "")[-5000:])
+        candidates = list(install_root.glob("mongodb-linux-*/bin/mongod"))
+        if not candidates:
+            raise RuntimeError("MongoDB archive extracted, but bin/mongod was not found.")
+        mongod_binary = candidates[0]
+
+    # Check shared libraries before attempting to start mongod. Colab's Ubuntu image
+    # usually already has these runtime libraries; this reveals exactly what's missing.
+    if shutil.which("ldd"):
+        dependencies = subprocess.run(["ldd", str(mongod_binary)], text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        missing = [line.strip() for line in (dependencies.stdout or "").splitlines() if "not found" in line]
+        if missing:
+            raise RuntimeError("MongoDB is missing OS shared libraries in this Colab image:\n" + "\n".join(missing))
+
+    version_check = subprocess.run([str(mongod_binary), "--version"], text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45, check=False)
+    if version_check.returncode != 0:
+        raise RuntimeError("MongoDB mongod failed its --version check: " + (version_check.stdout or "")[-4000:])
+    path_link = Path("/usr/local/bin/mongod")
+    try:
+        if path_link.exists() or path_link.is_symlink():
+            path_link.unlink()
+        path_link.symlink_to(mongod_binary)
+    except OSError:
+        # The absolute path is returned below, so a PATH symlink is only a convenience.
+        pass
+    print("MongoDB Community Server installed:", (version_check.stdout or "").splitlines()[0])
+    print("MongoDB executable:", mongod_binary)
+    return str(mongod_binary)
 
 
 def ensure_local_mongodb():
@@ -496,11 +572,11 @@ def ensure_local_mongodb():
     except Exception:
         probe.close()
 
-    if not shutil.which("mongod"):
-        install_local_mongodb()
     mongod_binary = shutil.which("mongod")
     if not mongod_binary:
-        raise RuntimeError("MongoDB package installed, but the mongod executable was not found.")
+        mongod_binary = install_local_mongodb()
+    if not mongod_binary or not Path(mongod_binary).is_file():
+        raise RuntimeError("MongoDB installation completed, but the mongod executable was not found.")
 
     # Package post-install scripts may have attempted to start the default service.
     # Stop that service before launching our dedicated, Colab-temporary dbPath.
@@ -673,12 +749,18 @@ try:
             ollama_question_verified = True
             print("Free-form AI question test passed:", ask_answer[:160])
         except Exception as ai_exc:
-            print("WARNING: Backend-to-Ollama test failed:", ai_exc)
-            print("Check /content/sri-backend.log, /content/ollama-server.log and /content/ollama-install.log")
+            print("\nFATAL: The backend could not complete a real Ollama question.")
+            print("Backend log: /content/sri-backend.log")
+            print("Ollama server log: /content/ollama-server.log")
+            raise RuntimeError(f"Backend-to-Ollama verification failed: {type(ai_exc).__name__}: {ai_exc}") from ai_exc
     else:
-        print("Ollama diagnostic log: /content/ollama-install.log; server log: /content/ollama-server.log")
+        raise RuntimeError("FastAPI reports Ollama as not configured, even though the Colab launcher installed a model.")
 except Exception as exc:
-    print("WARNING: Could not read Ollama status from backend:", exc)
+    if isinstance(exc, RuntimeError) and str(exc).startswith(("Backend-to-Ollama verification failed", "FastAPI reports Ollama")):
+        raise
+    raise RuntimeError(f"Could not verify Ollama through FastAPI: {type(exc).__name__}: {exc}") from exc
+if not ollama_backend_verified or not ollama_question_verified:
+    raise RuntimeError("Ollama did not pass both required backend smoke tests; no public dashboard URL will be created.")
 
 # One Cloudflare Quick Tunnel exposes both the React frontend and FastAPI backend.
 # The backend serves /, /assets/*, /api/* and /demo-evidence/* from one origin.
