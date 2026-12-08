@@ -9,7 +9,10 @@ from .graph import G
 
 
 def seed_database(db: Session):
-    """Seed a rich, clearly labelled Karachi demo dataset without overwriting field data."""
+    """Seed demo data only when the launcher has confirmed that the database is empty."""
+    if os.getenv("SKIP_DEMO_SEED", "0").strip() == "1":
+        print("Existing database data detected; automatic demo seeding is disabled.")
+        return
     admin_email = os.getenv("ADMIN_EMAIL", "admin@smartroad.local").strip().lower()
     admin_password = os.getenv("ADMIN_PASSWORD", "RoadIntel@123")
     admin = db.query(User).filter(User.email == admin_email).first()
